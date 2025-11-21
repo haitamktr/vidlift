@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "VidLift - Smart Floating Player",
+  "version": "0.5.0",
+  "description": "Pop-up vidéo multi-plateforme avec mode productivité.",
+  "permissions": ["storage", "scripting"],
+  "host_permissions": ["*://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "VidLift"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "assets/icons/icon16.png",
+    "48": "assets/icons/icon48.png",
+    "128": "assets/icons/icon128.png"
+  }
+}
