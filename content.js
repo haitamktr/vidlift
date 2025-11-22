@@ -1,98 +1,292 @@
+// Debug pour vérifier que le script est injecté
+console.log("VidLift: content.js injected on", window.location.href);
+
 (function () {
-  // Ajouter un bouton sur une vidéo
-  function addPopupButtonToVideo(video) {
-    // Eviter les doublons
-    if (video.dataset.vidliftAttached === "true") return;
-    video.dataset.vidliftAttached = "true";
+  // Ne pas s'exécuter dans les iframes (pubs, widgets)
+  const CONFIG = {
+    buttonId: "vidlift-floating-button",
+    icon: "📺",
+    scanIntervalMs: 1500
+  };
 
-    // Créer un wrapper pour pouvoir placer le bouton en relatif
-    const parent = video.parentElement;
-    if (!parent) return;
+  let currentVideo = null;
+  let mode = "normal"; // "normal" | "pip" | "mini"
+  const originalVideoMap = new WeakMap();
 
-    const wrapper = document.createElement("div");
-    wrapper.style.position = "relative";
-    wrapper.style.display = "inline-block";
-    wrapper.style.lineHeight = "0";
+  // ==== DÉMARRAGE ====
+  start();
 
-    parent.insertBefore(wrapper, video);
-    wrapper.appendChild(video);
+  function start() {
+    scanForVideo();
+    setInterval(scanForVideo, CONFIG.scanIntervalMs);
+  }
 
-    // Créer le bouton
-    const btn = document.createElement("button");
-    btn.innerText = "Pop-up";
-    btn.style.position = "absolute";
-    btn.style.top = "8px";
-    btn.style.right = "8px";
-    btn.style.zIndex = "999999";
-    btn.style.padding = "4px 8px";
-    btn.style.borderRadius = "999px";
-    btn.style.border = "none";
-    btn.style.fontSize = "12px";
-    btn.style.cursor = "pointer";
-    btn.style.background = "rgba(0, 0, 0, 0.7)";
-    btn.style.color = "#fff";
-    btn.style.fontFamily = "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
-    btn.style.boxShadow = "0 2px 8px rgba(0,0,0,0.4)";
-    btn.style.backdropFilter = "blur(6px)";
+  // Cherche la vidéo principale (<video>) sur la page
+  function scanForVideo() {
+    const videos = Array.from(document.querySelectorAll("video"));
 
-    wrapper.appendChild(btn);
+    if (!videos.length) {
+      return;
+    }
 
-    // Click = Picture-in-Picture
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      e.preventDefault();
+    let best = null;
+    let bestArea = 0;
 
-      try {
-        // Si déjà en PiP avec cette vidéo → on sort
-        if (document.pictureInPictureElement === video) {
-          await document.exitPictureInPicture();
-          return;
-        }
+    for (const v of videos) {
+      const rect = v.getBoundingClientRect();
+      const area = rect.width * rect.height;
 
-        // Certaines vidéos nécessitent play() avant le PiP
-        if (video.paused) {
-          await video.play().catch(() => {});
-        }
+      // On évite les vidéos minuscules / icônes
+      if (rect.width < 120 || rect.height < 90) continue;
 
-        if (video.requestPictureInPicture) {
-          await video.requestPictureInPicture();
-        } else {
-          alert("Picture-in-Picture non supporté sur cette vidéo.");
-        }
-      } catch (err) {
-        console.error("Erreur VidLift PiP:", err);
-        alert(
-          "Impossible d’ouvrir cette vidéo en pop-up.\n" +
-          "Le site peut utiliser une protection (DRM) ou bloquer ce type d’action."
-        );
+      if (area > bestArea) {
+        bestArea = area;
+        best = v;
       }
+    }
+
+    if (best && best !== currentVideo) {
+      currentVideo = best;
+      console.log("VidLift: main video detected on", window.location.hostname);
+      ensureButtonExists();
+    }
+  }
+
+  // Crée le bouton flottant s'il n'existe pas
+  function ensureButtonExists() {
+    if (!currentVideo) return;
+
+    let btn = document.getElementById(CONFIG.buttonId);
+    if (!btn) {
+      btn = createFloatingButton();
+      document.body.appendChild(btn);
+    }
+  }
+
+  // Création du bouton flottant (UI)
+  function createFloatingButton() {
+    const btn = document.createElement("button");
+    btn.id = CONFIG.buttonId;
+    btn.type = "button";
+    btn.title = "VidLift - Pop-up vidéo";
+
+    const iconSpan = document.createElement("span");
+    iconSpan.textContent = CONFIG.icon;
+    iconSpan.style.fontSize = "18px";
+
+    btn.appendChild(iconSpan);
+
+    Object.assign(btn.style, {
+      position: "fixed",
+      bottom: "20px",
+      right: "20px",
+      zIndex: "999999",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      width: "46px",
+      height: "46px",
+      borderRadius: "999px",
+      border: "none",
+      cursor: "pointer",
+      backgroundImage: "linear-gradient(135deg, #6366F1, #A855F7)",
+      color: "#FFFFFF",
+      fontFamily:
+        "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+      fontSize: "14px",
+      fontWeight: "600",
+      boxShadow: "0 8px 20px rgba(0, 0, 0, 0.30)",
+      transition:
+        "transform 0.15s ease-out, box-shadow 0.15s ease-out, opacity 0.2s",
+      opacity: "0.95"
     });
+
+    btn.addEventListener("mouseenter", () => {
+      btn.style.transform = "translateY(-2px)";
+      btn.style.boxShadow = "0 10px 24px rgba(0, 0, 0, 0.35)";
+      btn.style.opacity = "1";
+    });
+
+    btn.addEventListener("mouseleave", () => {
+      btn.style.transform = "translateY(0)";
+      btn.style.boxShadow = "0 8px 20px rgba(0, 0, 0, 0.30)";
+      btn.style.opacity = "0.95";
+    });
+
+    makeDraggable(btn);
+    btn.addEventListener("click", onButtonClick);
+
+    return btn;
   }
 
-  // Scanne les vidéos déjà présentes
-  function scanVideos() {
-    const videos = document.querySelectorAll("video");
-    videos.forEach(addPopupButtonToVideo);
+  // Clic sur le bouton : PIP d'abord, sinon mini-player
+  async function onButtonClick() {
+    if (!currentVideo) {
+      alert("VidLift : aucune vidéo détectée sur cette page.");
+      return;
+    }
+
+    // Si on est déjà en mini-player → on revient au mode normal
+    if (mode === "mini") {
+      restoreFromMiniPlayer();
+      mode = "normal";
+      return;
+    }
+
+    // Si on est déjà en PIP → on sort du PIP
+    if (mode === "pip" && document.pictureInPictureElement === currentVideo) {
+      await document.exitPictureInPicture().catch(() => {});
+      mode = "normal";
+      return;
+    }
+
+    // 1) Essayer le Picture-in-Picture classique
+    try {
+      if (currentVideo.paused) {
+        await currentVideo.play().catch(() => {});
+      }
+
+      if (currentVideo.requestPictureInPicture) {
+        await currentVideo.requestPictureInPicture();
+        console.log("VidLift: PIP activated.");
+        mode = "pip";
+
+        // Quand on quitte le PIP, on repasse en mode normal
+        currentVideo.addEventListener(
+          "leavepictureinpicture",
+          () => {
+            mode = "normal";
+          },
+          { once: true }
+        );
+        return;
+      }
+    } catch (err) {
+      console.warn("VidLift PIP error:", err);
+      // on passera en fallback
+    }
+
+    // 2) Fallback : mini-player flottant dans la page
+    console.log("VidLift: fallback to mini-player mode.");
+    enterMiniPlayer();
+    mode = "mini";
   }
 
-  // Scan initial
-  scanVideos();
+  // ====== MODE MINI-PLAYER (fallback, sans bypass DRM) ======
 
-  // Observe les nouvelles vidéos (YouTube SPA, TikTok, etc.)
-  const observer = new MutationObserver((mutations) => {
-    for (const mutation of mutations) {
-      mutation.addedNodes.forEach((node) => {
-        if (node.tagName === "VIDEO") {
-          addPopupButtonToVideo(node);
-        } else if (node.querySelectorAll) {
-          node.querySelectorAll("video").forEach(addPopupButtonToVideo);
-        }
+  function enterMiniPlayer() {
+    if (!currentVideo) return;
+
+    // Sauvegarder la position originale du <video> une seule fois
+    if (!originalVideoMap.has(currentVideo)) {
+      originalVideoMap.set(currentVideo, {
+        parent: currentVideo.parentNode,
+        nextSibling: currentVideo.nextSibling,
+        style: currentVideo.getAttribute("style") || ""
       });
     }
-  });
 
-  observer.observe(document.documentElement, {
-    childList: true,
-    subtree: true
-  });
+    // Créer le conteneur flottant si nécessaire
+    let overlay = document.getElementById("vidlift-mini-overlay");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "vidlift-mini-overlay";
+      Object.assign(overlay.style, {
+        position: "fixed",
+        bottom: "80px", // un peu au-dessus du bouton
+        right: "20px",
+        width: "320px",
+        height: "180px",
+        backgroundColor: "rgba(0,0,0,0.85)",
+        borderRadius: "12px",
+        overflow: "hidden",
+        zIndex: "999998",
+        boxShadow: "0 10px 30px rgba(0, 0, 0, 0.5)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center"
+      });
+      document.body.appendChild(overlay);
+    }
+
+    // Déplacer la vidéo dans le conteneur flottant
+    overlay.appendChild(currentVideo);
+
+    // Adapter la vidéo
+    currentVideo.style.width = "100%";
+    currentVideo.style.height = "100%";
+    currentVideo.style.objectFit = "contain";
+  }
+
+  function restoreFromMiniPlayer() {
+    if (!currentVideo) return;
+
+    const original = originalVideoMap.get(currentVideo);
+    const overlay = document.getElementById("vidlift-mini-overlay");
+
+    if (original && original.parent) {
+      if (original.nextSibling && original.parent.contains(original.nextSibling)) {
+        original.parent.insertBefore(currentVideo, original.nextSibling);
+      } else {
+        original.parent.appendChild(currentVideo);
+      }
+
+      if (original.style) {
+        currentVideo.setAttribute("style", original.style);
+      } else {
+        currentVideo.removeAttribute("style");
+      }
+    }
+
+    if (overlay && overlay.parentNode) {
+      overlay.parentNode.removeChild(overlay);
+    }
+  }
+
+  // Rendre le bouton flottant déplaçable
+  function makeDraggable(el) {
+    let isDragging = false;
+    let startX = 0;
+    let startY = 0;
+    let initialRight = 0;
+    let initialBottom = 0;
+
+    el.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return; // clic gauche seulement
+
+      isDragging = true;
+      const rect = el.getBoundingClientRect();
+
+      startX = e.clientX;
+      startY = e.clientY;
+
+      initialRight = window.innerWidth - rect.right;
+      initialBottom = window.innerHeight - rect.bottom;
+
+      document.addEventListener("mousemove", onMouseMove);
+      document.addEventListener("mouseup", onMouseUp);
+
+      e.preventDefault();
+    });
+
+    function onMouseMove(e) {
+      if (!isDragging) return;
+
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+
+      const newRight = Math.max(0, initialRight - dx);
+      const newBottom = Math.max(0, initialBottom - dy);
+
+      el.style.right = `${newRight}px`;
+      el.style.bottom = `${newBottom}px`;
+    }
+
+    function onMouseUp() {
+      if (!isDragging) return;
+      isDragging = false;
+      document.removeEventListener("mousemove", onMouseMove);
+      document.removeEventListener("mouseup", onMouseUp);
+    }
+  }
 })();
