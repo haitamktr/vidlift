@@ -1,7 +1,5 @@
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.type === "GET_PLAN") {
-    // Plus tard : lire depuis chrome.storage ("free" / "pro")
-    sendResponse({ plan: "free" });
-    return true;
-  }
+chrome.commands.onCommand.addListener(async (command) => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) return;
+  chrome.tabs.sendMessage(tab.id, { type: "VIDLIFT_CMD", command });
 });

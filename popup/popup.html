@@ -8,22 +8,39 @@
 <body>
   <div id="app">
     <h1>VidLift</h1>
-    <p class="tagline">Floating video player</p>
+    <p class="subtitle">Player vidéo flottant</p>
 
-    <div class="status">
-      Plan actuel : <span id="plan-label">...</span>
-    </div>
+    <section class="card">
+      <h2>Activation</h2>
+      <label class="row">
+        <input id="enable-global" type="checkbox" />
+        <span>Activer VidLift sur tous les sites</span>
+      </label>
 
-    <button id="go-pro">Passer à VidLift Pro</button>
+      <label class="row">
+        <input id="disable-current" type="checkbox" />
+        <span>Désactiver sur ce site</span>
+      </label>
+      <p id="current-host" class="hint"></p>
+    </section>
 
-    <div class="features">
-      <h2>Fonctionnalités</h2>
-      <ul>
-        <li>Pop-up vidéo multi-sites</li>
-        <li>Mode productivité (Pomodoro, bientôt)</li>
-        <li>Thèmes et options avancées en version Pro</li>
-      </ul>
-    </div>
+    <section class="card">
+      <h2>Mode par défaut</h2>
+      <label class="row">
+        <input type="radio" name="mode" value="pip" id="mode-pip" />
+        <span>Picture-in-Picture (natif navigateur)</span>
+      </label>
+      <label class="row">
+        <input type="radio" name="mode" value="mini" id="mode-mini" />
+        <span>Mini-lecteur flottant dans la page</span>
+      </label>
+    </section>
+
+    <section class="card small">
+      <h2>Plan</h2>
+      <p id="plan-label">VidLift Free</p>
+      <!-- plus tard tu pourras ajouter un bouton “Passer à Pro” -->
+    </section>
   </div>
 
   <script src="popup.js"></script>
