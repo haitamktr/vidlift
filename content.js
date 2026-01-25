@@ -1,391 +1,684 @@
-// VidLift Premium Mini-Player (Shadow DOM + Save position + Keyboard)
+// content.js — VidLift (Final) ✅
+// - Mini overlay premium (same design)
+// - Auto PiP when leaving tab/page ONLY if video is playing
+// - YouTube "leave page" fix: visibilitychange + pagehide triggers
+// - TikTok/Shorts: ArrowDown/ArrowUp scroll when overlay is open (no broken buttons)
+// - Resize by grabbing BORDER (no visible handles)
+// - IMPORTANT: overlay anchored with LEFT/TOP so resizing grows in the same direction
+// - ✅ Buttons auto-change based on: paused/playing + muted/unmuted (+ speed sync)
+// - ✅ ALL BUTTONS SCALE with overlay size (controls + header actions)
+// - ✅ Aspect ratio LOCK during resize (overlay keeps same shape)
+
 console.log("VidLift: content.js injected on", window.location.href);
 
 (function () {
   const CONFIG = {
     buttonId: "vidlift-floating-button",
-    hostId: "vidlift-shadow-host",
     overlayId: "vidlift-mini-overlay",
-    scanIntervalMs: 1200,
-    icon: "📺",
-    // seek steps
-    seekSeconds: 5
-  };
-
-  const STORE_DEFAULTS = {
-    vidliftEnableGlobal: true,
-    vidliftDisabledHosts: [],
-    // force mini for consistent UI
-    vidliftDefaultMode: "mini",
-    // saved positions
-    vidliftBtnPos: null,   // { right, bottom }
-    vidliftMiniPos: null   // { right, bottom }
+    scanIntervalMs: 1000,
+    defaultWidth: 420,
+    defaultHeight: 240,
+    minWidth: 260,
+    minHeight: 160,
+    defaultOpacity: 0.92,
+    resizeEdgePx: 10
   };
 
   let currentVideo = null;
-  let mode = "normal"; // normal | mini
+  let mode = "normal"; // normal | mini | pip
   const originalVideoMap = new WeakMap();
 
-  // Shadow DOM refs
-  let shadowHost = null;
-  let shadowRoot = null;
-
-  // UI refs
-  let ui = {
-    overlay: null,
-    header: null,
-    body: null,
-    controls: null,
-    btnClose: null,
-    btnPlay: null,
-    btnBack: null,
-    btnFwd: null,
-    btnMute: null,
-    time: null,
-    progress: null,
-    progressFill: null,
-    toast: null
+  let uiSettings = {
+    width: CONFIG.defaultWidth,
+    height: CONFIG.defaultHeight,
+    opacity: CONFIG.defaultOpacity
   };
 
-  // state
-  let rafId = null;
-  let isDragging = false;
-  let dragStart = { x: 0, y: 0, right: 0, bottom: 0 };
-  let isBtnDragging = false;
-  let btnDragStart = { x: 0, y: 0, right: 0, bottom: 0 };
+  // ---------------------------------------------------------
+  // Runtime settings (from popup/background)
+  // ---------------------------------------------------------
+  let runtimeSettings = {
+    vidliftDefaultMode: "pip",              // pip | mini
+    vidliftAutoPiPOnTabChange: true,        // used as global autoPiP enable
+    vidliftReturnToMiniOnFocus: true
+  };
 
-  ////////////////////////////////////////////////////////
-  // 1) Options (respect enable/disabled hosts)
-  ////////////////////////////////////////////////////////
-  function readSettings(cb) {
+  function loadRuntimeSettings() {
     try {
-      if (!chrome?.storage?.sync) return cb(STORE_DEFAULTS);
-      chrome.storage.sync.get(STORE_DEFAULTS, (data) => cb(data));
+      chrome.storage?.sync?.get(
+        {
+          vidliftDefaultMode: "pip",
+          vidliftAutoPiPOnTabChange: true,
+          vidliftReturnToMiniOnFocus: true
+        },
+        (s) => { runtimeSettings = { ...runtimeSettings, ...s }; }
+      );
+    } catch {}
+  }
+  loadRuntimeSettings();
+
+  try {
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      if (area !== "sync") return;
+      for (const k of ["vidliftDefaultMode","vidliftAutoPiPOnTabChange","vidliftReturnToMiniOnFocus"]) {
+        if (changes[k]) runtimeSettings[k] = changes[k].newValue;
+      }
+    });
+  } catch {}
+
+  // ---------------------------------------------------------
+  // User activation tracking (PiP security)
+  // ---------------------------------------------------------
+  let vlLastUserActivation = 0;
+  function vlMarkUserActivation() { vlLastUserActivation = Date.now(); }
+  function vlHasRecentUserActivation(ms = 8000) {
+    return Date.now() - vlLastUserActivation <= ms;
+  }
+  window.addEventListener("pointerdown", vlMarkUserActivation, { capture: true });
+  window.addEventListener("keydown", vlMarkUserActivation, { capture: true });
+  window.addEventListener("touchend", vlMarkUserActivation, { capture: true });
+
+  // ---------------------------------------------------------
+  // Premium toast
+  // ---------------------------------------------------------
+  let vlToastEl = null;
+  let vlToastTimer = null;
+  function vlShowToast(text) {
+    try {
+      if (!vlToastEl) {
+        vlToastEl = document.createElement("div");
+        Object.assign(vlToastEl.style, {
+          position: "fixed",
+          left: "20px",
+          bottom: "20px",
+          zIndex: "999999",
+          padding: "10px 12px",
+          borderRadius: "14px",
+          border: "1px solid rgba(255,255,255,.16)",
+          background: "rgba(2,6,23,.72)",
+          color: "rgba(255,255,255,.92)",
+          font: "700 12px/1.2 system-ui",
+          boxShadow: "0 18px 50px rgba(0,0,0,.45)",
+          backdropFilter: "blur(14px)",
+          WebkitBackdropFilter: "blur(14px)",
+          maxWidth: "360px"
+        });
+        document.body.appendChild(vlToastEl);
+      }
+      vlToastEl.textContent = text;
+      vlToastEl.style.display = "block";
+      clearTimeout(vlToastTimer);
+      vlToastTimer = setTimeout(() => {
+        if (vlToastEl) vlToastEl.style.display = "none";
+      }, 2400);
+    } catch {}
+  }
+
+  // ---------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------
+  function isVideoPlaying(v) {
+    return !!v && !v.paused && !v.ended && v.readyState >= 2;
+  }
+  function wasPlayingBeforeMove(v) {
+    return !!v && !v.paused && !v.ended;
+  }
+  function isGoodCandidate(v) {
+    const r = v.getBoundingClientRect();
+    return r.width >= 160 && r.height >= 100;
+  }
+  function vlIsMuted(v) {
+    return !!v && (v.muted || v.volume === 0);
+  }
+
+  // TikTok sometimes disables PiP
+  function vlForceEnablePiP(video) {
+    try {
+      video.removeAttribute?.("disablepictureinpicture");
+      if ("disablePictureInPicture" in video) video.disablePictureInPicture = false;
+      return true;
     } catch {
-      cb(STORE_DEFAULTS);
+      return false;
     }
   }
 
-  readSettings((data) => {
-    const host = window.location.hostname;
-    if (!data.vidliftEnableGlobal) return;
-    if (data.vidliftDisabledHosts?.includes(host)) return;
+  function pickBestVideo(videos) {
+    const playing = videos.filter((v) => isGoodCandidate(v) && isVideoPlaying(v));
+    if (playing.length) {
+      let best = playing[0], bestArea = 0;
+      for (const v of playing) {
+        const r = v.getBoundingClientRect();
+        const a = r.width * r.height;
+        if (a > bestArea) { bestArea = a; best = v; }
+      }
+      return best;
+    }
 
-    ensureShadow();
-    startScan();
-    ensureFloatingButton(data.vidliftBtnPos);
-  });
+    let best = null, bestArea = 0;
+    for (const v of videos) {
+      if (!isGoodCandidate(v)) continue;
+      const r = v.getBoundingClientRect();
+      const a = r.width * r.height;
+      if (a > bestArea) { bestArea = a; best = v; }
+    }
+    return best;
+  }
 
-  ////////////////////////////////////////////////////////
-  // 2) Scan video
-  ////////////////////////////////////////////////////////
-  function startScan() {
+  // ---------------------------------------------------------
+  // Storage (UI size)
+  // ---------------------------------------------------------
+  function loadUiSettings(cb) {
+    try {
+      chrome.storage?.sync?.get(
+        {
+          vidliftMiniWidth: CONFIG.defaultWidth,
+          vidliftMiniHeight: CONFIG.defaultHeight,
+          vidliftMiniOpacity: CONFIG.defaultOpacity
+        },
+        (data) => {
+          uiSettings.width = Number(data.vidliftMiniWidth) || CONFIG.defaultWidth;
+          uiSettings.height = Number(data.vidliftMiniHeight) || CONFIG.defaultHeight;
+          const op = Number(data.vidliftMiniOpacity);
+          uiSettings.opacity = Number.isFinite(op) ? op : CONFIG.defaultOpacity;
+          cb?.();
+        }
+      );
+    } catch {
+      cb?.();
+    }
+  }
+  function saveUiSettings() {
+    try {
+      chrome.storage?.sync?.set({
+        vidliftMiniWidth: uiSettings.width,
+        vidliftMiniHeight: uiSettings.height,
+        vidliftMiniOpacity: uiSettings.opacity
+      });
+    } catch {}
+  }
+
+  // ---------------------------------------------------------
+  // ✅ Responsive scaling of all buttons based on overlay size
+  // ---------------------------------------------------------
+  function vlApplyResponsiveScale(overlay) {
+    if (!overlay) return;
+
+    const r = overlay.getBoundingClientRect();
+    const scaleW = r.width / CONFIG.defaultWidth;
+    const scaleH = r.height / CONFIG.defaultHeight;
+
+    // clamp to keep UI readable (smaller)
+    const s = Math.max(0.70, Math.min(1.15, (scaleW + scaleH) / 2));
+
+    // compact mode: when overlay is small, hide pill text to prevent overflow
+    overlay.classList.toggle("vl-compact", r.width < 360);
+
+    // smaller base sizes
+    const btn = Math.round(30 * s);
+    const pill = btn;
+    const icon = Math.round(16 * s);
+    const pad = Math.round(9 * s);
+    const gap = Math.round(9 * s);
+
+    const headH = Math.round(36 * s);
+    const headPad = Math.round(10 * s);
+    const headTitle = Math.round(11 * s);
+
+    overlay.style.setProperty("--vl-btn", `${btn}px`);
+    overlay.style.setProperty("--vl-pill", `${pill}px`);
+    overlay.style.setProperty("--vl-icon", `${icon}px`);
+    overlay.style.setProperty("--vl-pad", `${pad}px`);
+    overlay.style.setProperty("--vl-gap", `${gap}px`);
+    overlay.style.setProperty("--vl-head-h", `${headH}px`);
+    overlay.style.setProperty("--vl-head-pad", `${headPad}px`);
+    overlay.style.setProperty("--vl-head-title", `${headTitle}px`);
+  }
+
+  // ---------------------------------------------------------
+  // Premium CSS (same design) + ✅ uses CSS vars for scaling
+  // ---------------------------------------------------------
+  let premiumCssInjected = false;
+  function injectPremiumStyles() {
+    if (premiumCssInjected) return;
+    premiumCssInjected = true;
+
+    const style = document.createElement("style");
+    style.textContent = `
+      :root{
+        --vl-stroke: rgba(255,255,255,.14);
+        --vl-text: rgba(255,255,255,.92);
+        --vl-sub: rgba(255,255,255,.70);
+        --vl-shadow: 0 18px 60px rgba(0,0,0,.45);
+        --vl-radius: 18px;
+
+        /* base sizes (overridden per overlay by vlApplyResponsiveScale) */
+        --vl-btn: 34px;
+        --vl-pill: 34px;
+        --vl-pad: 10px;
+        --vl-gap: 10px;
+        --vl-icon: 18px;
+
+        --vl-head-h: 40px;
+        --vl-head-pad: 12px;
+        --vl-head-title: 12px;
+      }
+
+      /* box sizing safety */
+      #${CONFIG.overlayId}, #${CONFIG.overlayId} *{ box-sizing: border-box; }
+
+      #${CONFIG.overlayId}{
+        border-radius: var(--vl-radius);
+        border: 1px solid var(--vl-stroke);
+        box-shadow: var(--vl-shadow);
+        overflow: hidden;
+        backdrop-filter: blur(18px) saturate(1.25);
+        -webkit-backdrop-filter: blur(18px) saturate(1.25);
+      }
+
+      .vl-header{
+        position:absolute; left:0; right:0; top:0;
+        height: var(--vl-head-h, 40px);
+        display:flex; align-items:center; justify-content:space-between;
+        padding: 0 var(--vl-head-pad, 12px);
+        color: var(--vl-text);
+        background: linear-gradient(180deg, rgba(2,6,23,.62), rgba(2,6,23,.06));
+        cursor: move;
+        user-select:none;
+        z-index: 6;
+      }
+
+      .vl-title{
+        font: 700 var(--vl-head-title, 12px)/1.2 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        letter-spacing:.2px;
+        white-space: nowrap;
+        overflow:hidden;
+        text-overflow: ellipsis;
+        max-width: 72%;
+        opacity:.95;
+      }
+      .vl-actions{ display:flex; gap:8px; align-items:center; }
+
+      .vl-iconbtn{
+        width: calc(var(--vl-btn, 34px) - 8px);
+        height: calc(var(--vl-btn, 34px) - 8px);
+        border-radius: 10px;
+        border: 1px solid rgba(255,255,255,.10);
+        background: rgba(255,255,255,.06);
+        color: var(--vl-text);
+        display:flex; align-items:center; justify-content:center;
+        padding: 0;
+        cursor:pointer;
+        transition: transform .15s ease, background .15s ease, border-color .15s ease;
+      }
+      .vl-iconbtn:hover{
+        transform: translateY(-1px);
+        background: rgba(255,255,255,.10);
+        border-color: rgba(255,255,255,.18);
+      }
+
+      .vl-body{
+        position:relative;
+        width:100%; height:100%;
+        background: rgba(0,0,0,.35);
+      }
+
+      /* controls: wrap + never overflow */
+      .vl-controls{
+        position:absolute; left:12px; right:12px; bottom:12px;
+        display:flex;
+        align-items:center;
+        justify-content:center;
+        flex-wrap: wrap;
+        gap: var(--vl-gap, 10px);
+        row-gap: calc(var(--vl-gap, 10px) - 2px);
+        padding: var(--vl-pad, 10px) calc(var(--vl-pad, 10px) + 2px);
+        border-radius: 14px;
+        border: 1px solid rgba(255,255,255,.12);
+        background: linear-gradient(180deg, rgba(2,6,23,.55), rgba(2,6,23,.25));
+        backdrop-filter: blur(16px) saturate(1.25);
+        -webkit-backdrop-filter: blur(16px) saturate(1.25);
+        max-width: 100%;
+        overflow: hidden;
+        opacity: 0;
+        transform: translateY(6px);
+        transition: opacity .18s ease, transform .18s ease;
+        z-index: 6;
+      }
+      #${CONFIG.overlayId}:hover .vl-controls{ opacity: 1; transform: translateY(0); }
+
+      .vl-btn{
+        width: var(--vl-btn, 34px);
+        height: var(--vl-btn, 34px);
+        border-radius: 12px;
+        border: 1px solid rgba(255,255,255,.12);
+        background: rgba(255,255,255,.06);
+        color: var(--vl-text);
+        display:flex; align-items:center; justify-content:center;
+        padding: 0;
+        line-height: 0;
+        cursor:pointer;
+        transition: transform .15s ease, background .15s ease, border-color .15s ease;
+        flex: 0 0 auto;
+      }
+      .vl-btn:hover{
+        transform: translateY(-1px);
+        background: rgba(255,255,255,.10);
+        border-color: rgba(255,255,255,.18);
+      }
+
+      .vl-pill{
+        height: var(--vl-pill, 34px);
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px solid rgba(255,255,255,.12);
+        background: rgba(255,255,255,.06);
+        color: var(--vl-text);
+        display:flex; align-items:center; justify-content:center;
+        gap:6px;
+        font: 700 12px/1 system-ui;
+        cursor:pointer;
+        transition: transform .15s ease, background .15s ease, border-color .15s ease;
+        flex: 0 0 auto;
+        white-space: nowrap;
+      }
+      .vl-pill:hover{
+        transform: translateY(-1px);
+        background: rgba(255,255,255,.10);
+        border-color: rgba(255,255,255,.18);
+      }
+
+      /* compact: hide pill text to avoid overflow */
+      #${CONFIG.overlayId}.vl-compact .vl-pill span{ display:none; }
+      #${CONFIG.overlayId}.vl-compact .vl-pill{ padding: 0 8px; }
+
+      .vl-opacity{
+        position:absolute; left:12px; right:12px; bottom:64px;
+        display:flex; gap:10px; align-items:center;
+        padding: 8px 10px;
+        border-radius: 12px;
+        border: 1px solid rgba(255,255,255,.12);
+        background: rgba(2,6,23,.35);
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
+        opacity:0;
+        transform: translateY(6px);
+        transition: opacity .18s ease, transform .18s ease;
+        z-index:6;
+      }
+      #${CONFIG.overlayId}.vl-show-opacity .vl-opacity{ opacity:1; transform: translateY(0); }
+      .vl-opacity label{ font: 800 11px/1 system-ui; color: var(--vl-sub); min-width: 54px; }
+      .vl-opacity input[type="range"]{ width: 100%; accent-color: #7c3aed; }
+
+      .vl-btn svg, .vl-iconbtn svg, .vl-pill svg{
+        width: var(--vl-icon, 18px);
+        height: var(--vl-icon, 18px);
+        display:block;
+      }
+
+      #${CONFIG.buttonId}{ border:none !important; outline:none !important; }
+    `;
+    document.documentElement.appendChild(style);
+  }
+
+  // ---------------------------------------------------------
+  // Auto PiP when leaving tab/page
+  // ---------------------------------------------------------
+  function shouldAutoPiPNow() {
+    return (
+      runtimeSettings.vidliftDefaultMode === "pip" &&
+      !!runtimeSettings.vidliftAutoPiPOnTabChange &&
+      mode === "mini" &&
+      !!currentVideo &&
+      isVideoPlaying(currentVideo)
+    );
+  }
+
+  function handleLeavePageTryPiP() {
+  if (!shouldAutoPiPNow()) return;
+
+  // ✅ Important: PiP doit être déclenché juste après un geste utilisateur récent
+  if (!vlHasRecentUserActivation(12000)) {
+    vlShowToast("Auto PiP : clique une fois sur la page puis quitte l’onglet/la page.");
+    return;
+  }
+
+  // ✅ Try with a tiny delay (helps YouTube / pagehide timing)
+  setTimeout(() => {
+    vlTryEnterPiP({ requirePlaying: true }).then((res) => {
+      // ✅ one retry (some sites delay video readiness)
+      if (!res?.ok) {
+        setTimeout(() => vlTryEnterPiP({ requirePlaying: true }), 120);
+      }
+    });
+  }, 30);
+}
+
+
+  window.addEventListener("blur", () => {
+  // parfois plus fiable que visibilitychange
+  if (document.visibilityState === "hidden") handleLeavePageTryPiP();
+});
+
+
+  // ---------------------------------------------------------
+  // TikTok/Shorts: ArrowDown / ArrowUp scroll only while overlay exists
+  // ---------------------------------------------------------
+  function overlayExists() {
+    return !!document.getElementById(CONFIG.overlayId);
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (!overlayExists()) return;
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+
+    const tag = (e.target?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || e.target?.isContentEditable) return;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      window.scrollBy({ top: Math.round(window.innerHeight * 0.92), behavior: "smooth" });
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      window.scrollBy({ top: -Math.round(window.innerHeight * 0.92), behavior: "smooth" });
+    }
+  }, { capture: true });
+
+  // ---------------------------------------------------------
+  // Start scanning
+  // ---------------------------------------------------------
+  loadUiSettings(() => {
     scanForVideo();
     setInterval(scanForVideo, CONFIG.scanIntervalMs);
-  }
+  });
 
   function scanForVideo() {
     const videos = Array.from(document.querySelectorAll("video"));
     if (!videos.length) return;
 
-    let best = null;
-    let bestArea = 0;
-
-    for (const v of videos) {
-      const rect = v.getBoundingClientRect();
-      if (rect.width < 120 || rect.height < 90) continue;
-      const area = rect.width * rect.height;
-      if (area > bestArea) {
-        bestArea = area;
-        best = v;
-      }
-    }
-
+    const best = pickBestVideo(videos);
     if (best && best !== currentVideo) {
       currentVideo = best;
-      // console.log("VidLift: main video detected");
+
+      vlForceEnablePiP(currentVideo);
+      currentVideo.addEventListener("loadedmetadata", () => vlForceEnablePiP(currentVideo), { once: true });
+
+      bindPiPEvents(currentVideo);
+      bindStateEvents(currentVideo);
+      bindOverlayShortcuts(currentVideo);
+
+      ensureButtonExists();
+      vlUpdateOverlayButtons();
     }
   }
 
-  ////////////////////////////////////////////////////////
-  // 3) Shadow DOM (isolation totale du style)
-  ////////////////////////////////////////////////////////
-  function ensureShadow() {
-    if (shadowRoot) return;
+  // ---------------------------------------------------------
+  // Dynamic overlay buttons (Play/Pause, Mute/Unmute, Speed)
+  // ---------------------------------------------------------
+  function vlUpdateOverlayButtons() {
+    const ov = document.getElementById(CONFIG.overlayId);
+    if (!ov || !currentVideo) return;
 
-    shadowHost = document.getElementById(CONFIG.hostId);
-    if (!shadowHost) {
-      shadowHost = document.createElement("div");
-      shadowHost.id = CONFIG.hostId;
-      shadowHost.style.all = "initial";
-      shadowHost.style.position = "fixed";
-      shadowHost.style.inset = "0";
-      shadowHost.style.zIndex = "2147483647";
-      shadowHost.style.pointerEvents = "none";
-      document.documentElement.appendChild(shadowHost);
+    const btnPlay = ov.querySelector('[data-vl="play"]');
+    if (btnPlay) {
+      const paused = currentVideo.paused || currentVideo.ended;
+      btnPlay.innerHTML = paused ? svgIcon("play") : svgIcon("pause");
+      btnPlay.title = paused ? "Lecture" : "Pause";
     }
 
-    shadowRoot = shadowHost.attachShadow({ mode: "open" });
-
-    const style = document.createElement("style");
-    style.textContent = `
-      :host { all: initial; }
-      .vdl-btn {
-        pointer-events: auto;
-        position: fixed;
-        width: 50px; height: 50px;
-        border-radius: 999px;
-        border: 1px solid rgba(255,255,255,.16);
-        background: radial-gradient(120% 120% at 30% 20%, rgba(99,102,241,.95), rgba(168,85,247,.92));
-        box-shadow: 0 18px 50px rgba(0,0,0,.45);
-        display: grid; place-items: center;
-        cursor: pointer;
-        user-select: none;
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
-        transition: transform .16s ease, box-shadow .16s ease, filter .16s ease, opacity .16s ease;
-        opacity: .96;
-      }
-      .vdl-btn:hover { transform: translateY(-2px) scale(1.02); box-shadow: 0 24px 66px rgba(0,0,0,.56); filter: saturate(1.1); opacity: 1; }
-      .vdl-btn:active { transform: translateY(0) scale(.98); }
-      .vdl-btn .ic { font-family: system-ui, sans-serif; font-size: 18px; color: white; }
-
-      .overlay {
-        pointer-events: auto;
-        position: fixed;
-        width: 420px; height: 260px;
-        border-radius: 18px;
-        overflow: hidden;
-        border: 1px solid rgba(148,163,184,.18);
-        box-shadow: 0 26px 90px rgba(0,0,0,.62);
-        background:
-          radial-gradient(1200px 400px at top left, rgba(99,102,241,.22), transparent 55%),
-          radial-gradient(900px 300px at bottom right, rgba(168,85,247,.18), transparent 55%),
-          rgba(2,6,23,.78);
-        backdrop-filter: blur(14px);
-        -webkit-backdrop-filter: blur(14px);
-        display: flex;
-        flex-direction: column;
-      }
-
-      .header {
-        height: 38px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 0 10px;
-        background: linear-gradient(90deg, rgba(15,23,42,.86), rgba(2,6,23,.62));
-        border-bottom: 1px solid rgba(148,163,184,.12);
-        color: rgba(229,231,235,.92);
-        font-family: system-ui, sans-serif;
-        font-size: 12px;
-        user-select: none;
-        cursor: move;
-      }
-      .title {
-        min-width: 0;
-        display:flex;
-        align-items:center;
-        gap:10px;
-      }
-      .title .site {
-        max-width: 220px;
-        overflow: hidden;
-        white-space: nowrap;
-        text-overflow: ellipsis;
-        letter-spacing: .2px;
-        font-weight: 600;
-      }
-      .title .kbd {
-        font-size: 11px;
-        color: rgba(229,231,235,.62);
-        border: 1px solid rgba(148,163,184,.14);
-        padding: 3px 8px;
-        border-radius: 999px;
-        background: rgba(2,6,23,.35);
-      }
-
-      .close {
-        width: 28px; height: 28px;
-        border-radius: 10px;
-        border: 1px solid rgba(148,163,184,.14);
-        background: rgba(2,6,23,.25);
-        color: rgba(229,231,235,.78);
-        cursor: pointer;
-        display:grid; place-items:center;
-        transition: transform .12s ease, background .12s ease, color .12s ease;
-      }
-      .close:hover { background: rgba(2,6,23,.45); color: rgba(248,113,113,.95); transform: translateY(-1px); }
-
-      .body {
-        flex: 1 1 auto;
-        background: black;
-        display:flex;
-        align-items:center;
-        justify-content:center;
-      }
-
-      .controls {
-        height: 54px;
-        display:flex;
-        flex-direction: column;
-        gap: 8px;
-        padding: 10px 12px;
-        background: rgba(2,6,23,.70);
-        border-top: 1px solid rgba(148,163,184,.12);
-        backdrop-filter: blur(12px);
-        -webkit-backdrop-filter: blur(12px);
-        font-family: system-ui, sans-serif;
-      }
-
-      .row {
-        display:flex;
-        align-items:center;
-        justify-content: space-between;
-        gap: 10px;
-      }
-
-      .btns { display:flex; gap: 8px; align-items:center; }
-
-      .cbtn {
-        min-width: 44px;
-        height: 32px;
-        border-radius: 999px;
-        border: 1px solid rgba(148,163,184,.16);
-        background: rgba(31,41,55,.42);
-        color: rgba(229,231,235,.92);
-        cursor: pointer;
-        transition: transform .12s ease, background .12s ease, border .12s ease;
-        display:grid; place-items:center;
-        font-size: 12px;
-      }
-      .cbtn:hover { background: rgba(55,65,81,.70); border-color: rgba(148,163,184,.26); transform: translateY(-1px); }
-      .cbtn:active { transform: translateY(0) scale(.98); }
-
-      .time {
-        font-size: 12px;
-        color: rgba(229,231,235,.82);
-        letter-spacing: .2px;
-        min-width: 94px;
-        text-align: right;
-      }
-
-      .progress {
-        height: 6px;
-        border-radius: 999px;
-        background: rgba(148,163,184,.14);
-        overflow: hidden;
-        cursor: pointer;
-      }
-      .fill {
-        height: 100%;
-        width: 0%;
-        background: linear-gradient(90deg, rgba(99,102,241,.95), rgba(168,85,247,.92));
-        border-radius: 999px;
-      }
-
-      .toast {
-        pointer-events: none;
-        position: fixed;
-        padding: 7px 12px;
-        border-radius: 999px;
-        font-family: system-ui, sans-serif;
-        font-size: 12px;
-        font-weight: 650;
-        color: rgba(229,231,235,.92);
-        background: rgba(2,6,23,.72);
-        border: 1px solid rgba(148,163,184,.18);
-        box-shadow: 0 18px 50px rgba(0,0,0,.45);
-        opacity: 0;
-        transform: translateY(-6px);
-        transition: opacity .16s ease, transform .16s ease;
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
-      }
-      .toast.show { opacity: 1; transform: translateY(0); }
-    `;
-    shadowRoot.appendChild(style);
-  }
-
-  ////////////////////////////////////////////////////////
-  // 4) Floating button (shadow UI)
-  ////////////////////////////////////////////////////////
-  function ensureFloatingButton(savedPos) {
-    const existing = shadowRoot.querySelector(".vdl-btn");
-    if (existing) return;
-
-    const btn = document.createElement("div");
-    btn.className = "vdl-btn";
-    btn.setAttribute("role", "button");
-    btn.setAttribute("tabindex", "0");
-
-    const ic = document.createElement("div");
-    ic.className = "ic";
-    ic.textContent = CONFIG.icon;
-    btn.appendChild(ic);
-
-    // apply position
-    const pos = savedPos || { right: 20, bottom: 20 };
-    btn.style.right = `${pos.right}px`;
-    btn.style.bottom = `${pos.bottom}px`;
-
-    // drag
-    btn.addEventListener("mousedown", (e) => {
-      if (e.button !== 0) return;
-      isBtnDragging = true;
-      const rect = btn.getBoundingClientRect();
-      btnDragStart = {
-        x: e.clientX,
-        y: e.clientY,
-        right: window.innerWidth - rect.right,
-        bottom: window.innerHeight - rect.bottom
-      };
-      e.preventDefault();
-    });
-
-    window.addEventListener("mousemove", (e) => {
-      if (!isBtnDragging) return;
-      const dx = e.clientX - btnDragStart.x;
-      const dy = e.clientY - btnDragStart.y;
-      const newRight = Math.max(0, btnDragStart.right - dx);
-      const newBottom = Math.max(0, btnDragStart.bottom - dy);
-      btn.style.right = `${newRight}px`;
-      btn.style.bottom = `${newBottom}px`;
-    });
-
-    window.addEventListener("mouseup", () => {
-      if (!isBtnDragging) return;
-      isBtnDragging = false;
-      // save
-      saveToSync({ vidliftBtnPos: { right: px(btn.style.right), bottom: px(btn.style.bottom) } });
-    });
-
-    // click toggle
-    btn.addEventListener("click", () => toggleMini());
-
-    shadowRoot.appendChild(btn);
-  }
-
-  ////////////////////////////////////////////////////////
-  // 5) Mini-player UI (shadow)
-  ////////////////////////////////////////////////////////
-  function toggleMini() {
-    if (!currentVideo) {
-      toast("Aucune vidéo détectée");
-      return;
+    const btnMute = ov.querySelector('[data-vl="mute"]');
+    if (btnMute) {
+      const muted = vlIsMuted(currentVideo);
+      btnMute.innerHTML = muted ? svgIcon("muted") : svgIcon("volume");
+      btnMute.title = muted ? "Activer le son" : "Muet";
     }
-    if (mode === "mini") {
-      restoreFromMini();
-      mode = "normal";
-      return;
+
+    const spSpan = ov.querySelector('[data-vl="speed"] span');
+    if (spSpan) {
+      const txt = (currentVideo.playbackRate || 1).toFixed(2).replace(/\.00$/, ".0");
+      spSpan.textContent = `${txt}x`;
     }
-    enterMini();
-    mode = "mini";
   }
 
-  function enterMini() {
-    ensureShadow();
+  function bindStateEvents(video) {
+    if (!video || video.__vlStateBound) return;
+    video.__vlStateBound = true;
+
+    const sync = () => vlUpdateOverlayButtons();
+
+    video.addEventListener("play", sync);
+    video.addEventListener("pause", sync);
+    video.addEventListener("ended", sync);
+    video.addEventListener("volumechange", sync);
+    video.addEventListener("ratechange", sync);
+    video.addEventListener("loadedmetadata", sync);
+  }
+
+  // ---------------------------------------------------------
+  // Keyboard + double click shortcuts
+  // ---------------------------------------------------------
+  function bindOverlayShortcuts(video) {
+    if (!video || video.__vlShortcutsBound) return;
+    video.__vlShortcutsBound = true;
+
+    window.addEventListener("keydown", (e) => {
+      if (!currentVideo || currentVideo !== video) return;
+
+      const tag = (e.target?.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || e.target?.isContentEditable) return;
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+
+      if (e.key === "ArrowRight") {
+        currentVideo.currentTime = Math.min(
+          (currentVideo.duration || currentVideo.currentTime + 5),
+          currentVideo.currentTime + 5
+        );
+      }
+      if (e.key === "ArrowLeft") {
+        currentVideo.currentTime = Math.max(0, currentVideo.currentTime - 5);
+      }
+    }, { capture: true });
+
+    let lastClick = 0;
+    video.addEventListener("click", (e) => {
+      const now = Date.now();
+      if (now - lastClick < 300) {
+        const rect = video.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+
+        if (x < rect.width / 2) {
+          video.currentTime = Math.max(0, video.currentTime - 5);
+        } else {
+          video.currentTime = Math.min(
+            (video.duration || video.currentTime + 5),
+            video.currentTime + 5
+          );
+        }
+      }
+      lastClick = now;
+    }, true);
+  }
+
+  // ---------------------------------------------------------
+  // Floating button
+  // ---------------------------------------------------------
+  function ensureButtonExists() {
     if (!currentVideo) return;
+    if (document.getElementById(CONFIG.buttonId)) return;
+
+    const btn = document.createElement("button");
+    btn.id = CONFIG.buttonId;
+    btn.type = "button";
+    btn.title = "VidLift - Pop-up vidéo";
+    btn.innerHTML = `
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+        <path d="M10 9l5 3-5 3V9z"></path>
+      </svg>
+    `;
+
+    Object.assign(btn.style, {
+      position: "fixed",
+      bottom: "22px",
+      right: "22px",
+      zIndex: "999999",
+      width: "46px",
+      height: "46px",
+      borderRadius: "16px",
+      cursor: "pointer",
+      border: "1px solid rgba(255,255,255,.18)",
+      background: "linear-gradient(135deg, rgba(99,102,241,.92), rgba(168,85,247,.86))",
+      color: "#fff",
+      fontFamily: "system-ui, sans-serif",
+      boxShadow: "0 18px 42px rgba(0,0,0,0.42)",
+      display: "grid",
+      placeItems: "center",
+      opacity: "0.98",
+      transition: "transform 0.16s ease, box-shadow 0.16s ease, filter .16s ease"
+    });
+
+    btn.querySelector("svg").style.width = "20px";
+    btn.querySelector("svg").style.height = "20px";
+
+    btn.addEventListener("mouseenter", () => {
+      btn.style.transform = "translateY(-2px) scale(1.02)";
+      btn.style.boxShadow = "0 22px 52px rgba(0,0,0,0.55)";
+      btn.style.filter = "brightness(1.06)";
+    });
+    btn.addEventListener("mouseleave", () => {
+      btn.style.transform = "translateY(0) scale(1)";
+      btn.style.boxShadow = "0 18px 42px rgba(0,0,0,0.42)";
+      btn.style.filter = "brightness(1)";
+    });
+
+    btn.addEventListener("click", () => {
+      vlMarkUserActivation();
+      if (!currentVideo) return;
+
+      if (mode === "mini") {
+        restoreFromMiniPlayer();
+        mode = "normal";
+        return;
+      }
+      enterMiniPlayer();
+      mode = "normal";
+    });
+
+    document.body.appendChild(btn);
+  }
+
+  // ---------------------------------------------------------
+  // Mini overlay
+  // ---------------------------------------------------------
+  function enterMiniPlayer() {
+    if (!currentVideo) return;
+    vlMarkUserActivation();
+    injectPremiumStyles();
+    bindPiPEvents(currentVideo);
+    bindStateEvents(currentVideo);
+
+    const shouldResume = wasPlayingBeforeMove(currentVideo);
 
     if (!originalVideoMap.has(currentVideo)) {
       originalVideoMap.set(currentVideo, {
@@ -395,374 +688,512 @@ console.log("VidLift: content.js injected on", window.location.href);
       });
     }
 
-    // build overlay if needed
-    if (!ui.overlay) buildOverlay();
+    let overlay = document.getElementById(CONFIG.overlayId);
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = CONFIG.overlayId;
 
-    // attach video inside body
-    ui.body.innerHTML = "";
-    ui.body.appendChild(currentVideo);
+      Object.assign(overlay.style, {
+        position: "fixed",
+        left: "20px",
+        top: "80px",
+        width: `${uiSettings.width}px`,
+        height: `${uiSettings.height}px`,
+        zIndex: "999998",
+        background: "linear-gradient(180deg, rgba(15,23,42,.18), rgba(2,6,23,.32))",
+        opacity: String(uiSettings.opacity)
+      });
 
-    currentVideo.style.width = "100%";
-    currentVideo.style.height = "100%";
-    currentVideo.style.objectFit = "contain";
+      const body = document.createElement("div");
+      body.className = "vl-body";
 
-    // ensure playing state UI
-    syncPlayIcon();
-    syncMuteIcon();
+      const controls = document.createElement("div");
+      controls.className = "vl-controls";
 
-    // start UI loop
-    startUiLoop();
+      const btnBack = mkBtn(svgIcon("back"), "Reculer 5s", () => {
+        vlMarkUserActivation();
+        if (!currentVideo) return;
+        currentVideo.currentTime = Math.max(0, currentVideo.currentTime - 5);
+      });
 
-    toast("Mini-player activé · J/L = ±5s · K = Play/Pause");
+      const btnPlay = mkBtn(svgIcon("pause"), "Lecture / Pause", () => {
+        vlMarkUserActivation();
+        if (!currentVideo) return;
+        if (currentVideo.paused) currentVideo.play().catch(() => {});
+        else currentVideo.pause();
+        vlUpdateOverlayButtons();
+      });
+      btnPlay.dataset.vl = "play";
+
+      const btnMute = mkBtn(svgIcon("volume"), "Muet / Son", () => {
+        vlMarkUserActivation();
+        if (!currentVideo) return;
+        currentVideo.muted = !currentVideo.muted;
+        vlUpdateOverlayButtons();
+      });
+      btnMute.dataset.vl = "mute";
+
+      const btnFwd = mkBtn(svgIcon("forward"), "Avancer 5s", () => {
+        vlMarkUserActivation();
+        if (!currentVideo) return;
+        currentVideo.currentTime = Math.min(
+          currentVideo.duration || currentVideo.currentTime + 5,
+          currentVideo.currentTime + 5
+        );
+      });
+
+      const btnPiP = document.createElement("button");
+      btnPiP.className = "vl-pill";
+      btnPiP.title = "PiP";
+      btnPiP.innerHTML = `${svgIcon("pip")} <span>PiP</span>`;
+      btnPiP.addEventListener("click", () => {
+        vlMarkUserActivation();
+        vlTryEnterPiP({ requirePlaying: false });
+      });
+
+      const btnSpeed = document.createElement("button");
+      btnSpeed.className = "vl-pill";
+      btnSpeed.title = "Vitesse";
+      btnSpeed.innerHTML = `${svgIcon("speed")} <span>1.0x</span>`;
+      btnSpeed.dataset.vl = "speed";
+
+      const speeds = [1, 1.25, 1.5, 2];
+      btnSpeed.addEventListener("click", () => {
+        vlMarkUserActivation();
+        if (!currentVideo) return;
+
+        const cur = currentVideo.playbackRate || 1;
+        const idx = speeds.findIndex((s) => Math.abs(s - cur) < 0.001);
+        const next = (idx >= 0 ? idx : 0) + 1;
+        currentVideo.playbackRate = speeds[next % speeds.length];
+        vlUpdateOverlayButtons();
+      });
+
+      controls.append(btnBack, btnPlay, btnMute, btnFwd, btnPiP, btnSpeed);
+
+      const opacityPanel = document.createElement("div");
+      opacityPanel.className = "vl-opacity";
+
+      const opLabel = document.createElement("label");
+      opLabel.textContent = "Opacity";
+
+      const opInput = document.createElement("input");
+      opInput.type = "range";
+      opInput.min = "0.35";
+      opInput.max = "1";
+      opInput.step = "0.01";
+      opInput.value = String(uiSettings.opacity);
+      opInput.addEventListener("input", () => {
+        uiSettings.opacity = Number(opInput.value);
+        overlay.style.opacity = String(uiSettings.opacity);
+      });
+      opInput.addEventListener("change", saveUiSettings);
+
+      opacityPanel.append(opLabel, opInput);
+
+      const header = document.createElement("div");
+      header.className = "vl-header";
+
+      const title = document.createElement("div");
+      title.className = "vl-title";
+      title.textContent = `VidLift · ${window.location.hostname}`;
+
+      const actions = document.createElement("div");
+      actions.className = "vl-actions";
+
+      const btnOpacity = document.createElement("button");
+      btnOpacity.className = "vl-iconbtn";
+      btnOpacity.title = "Transparence";
+      btnOpacity.innerHTML = svgIcon("sliders");
+      btnOpacity.addEventListener("click", () => {
+        vlMarkUserActivation();
+        overlay.classList.toggle("vl-show-opacity");
+      });
+
+      const closeBtn = document.createElement("button");
+      closeBtn.className = "vl-iconbtn";
+      closeBtn.title = "Fermer";
+      closeBtn.innerHTML = svgIcon("x");
+      closeBtn.addEventListener("click", () => {
+        vlMarkUserActivation();
+        restoreFromMiniPlayer();
+        mode = "normal";
+      });
+
+      actions.append(btnOpacity, closeBtn);
+      header.append(title, actions);
+
+      body.append(controls, opacityPanel);
+      overlay.append(body, header);
+      document.body.appendChild(overlay);
+
+      makeDraggable(overlay, header);
+      makeResizableByBorder(overlay);
+
+      vlApplyResponsiveScale(overlay);
+    }
+
+    const body = overlay.querySelector(".vl-body");
+    if (!body) return;
+
+    body.insertBefore(currentVideo, body.firstChild);
+    Object.assign(currentVideo.style, {
+      width: "100%",
+      height: "100%",
+      objectFit: "contain",       // ✅ no distortion
+      objectPosition: "center",
+      background: "black"
+    });
+
+    bindStateEvents(currentVideo);
+    vlUpdateOverlayButtons();
+    vlApplyResponsiveScale(overlay);
+
+    if (shouldResume) {
+      setTimeout(() => currentVideo?.play?.().catch(() => {}), 60);
+    }
   }
 
-  function buildOverlay() {
-    const overlay = document.createElement("div");
-    overlay.className = "overlay";
+  function restoreFromMiniPlayer() {
+    if (!currentVideo) return;
+    const original = originalVideoMap.get(currentVideo);
+    const overlay = document.getElementById(CONFIG.overlayId);
 
-    // load saved position
-    readSettings((data) => {
-      const pos = data.vidliftMiniPos || { right: 20, bottom: 90 };
-      overlay.style.right = `${pos.right}px`;
-      overlay.style.bottom = `${pos.bottom}px`;
-    });
+    try {
+      if (original && original.parent) {
+        if (original.nextSibling && original.parent.contains(original.nextSibling)) {
+          original.parent.insertBefore(currentVideo, original.nextSibling);
+        } else {
+          original.parent.appendChild(currentVideo);
+        }
+        if (original.style) currentVideo.setAttribute("style", original.style);
+        else currentVideo.removeAttribute("style");
+      }
+    } catch {}
 
-    const header = document.createElement("div");
-    header.className = "header";
-
-    const title = document.createElement("div");
-    title.className = "title";
-
-    const site = document.createElement("div");
-    site.className = "site";
-    site.textContent = `VidLift · ${window.location.hostname}`;
-
-    const kbd = document.createElement("div");
-    kbd.className = "kbd";
-    kbd.textContent = "J/L ±5s · K";
-
-    title.appendChild(site);
-    title.appendChild(kbd);
-
-    const close = document.createElement("button");
-    close.className = "close";
-    close.type = "button";
-    close.textContent = "✕";
-    close.addEventListener("click", () => {
-      restoreFromMini();
-      mode = "normal";
-    });
-
-    header.appendChild(title);
-    header.appendChild(close);
-
-    const body = document.createElement("div");
-    body.className = "body";
-
-    const controls = document.createElement("div");
-    controls.className = "controls";
-
-    // progress
-    const progress = document.createElement("div");
-    progress.className = "progress";
-    const fill = document.createElement("div");
-    fill.className = "fill";
-    progress.appendChild(fill);
-
-    // progress seek on click
-    progress.addEventListener("click", (e) => {
-      if (!currentVideo || !Number.isFinite(currentVideo.duration)) return;
-      const rect = progress.getBoundingClientRect();
-      const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-      currentVideo.currentTime = ratio * currentVideo.duration;
-    });
-
-    const row = document.createElement("div");
-    row.className = "row";
-
-    const btns = document.createElement("div");
-    btns.className = "btns";
-
-    const bBack = mkBtn("«", "Reculer 5s (J)");
-    const bPlay = mkBtn("⏯", "Play/Pause (K)");
-    const bMute = mkBtn("🔊", "Mute/Unmute");
-    const bFwd  = mkBtn("»", "Avancer 5s (L)");
-
-    bBack.addEventListener("click", () => seekBy(-CONFIG.seekSeconds));
-    bFwd.addEventListener("click",  () => seekBy(CONFIG.seekSeconds));
-    bPlay.addEventListener("click", () => togglePlay());
-    bMute.addEventListener("click", () => toggleMute());
-
-    btns.appendChild(bBack);
-    btns.appendChild(bPlay);
-    btns.appendChild(bMute);
-    btns.appendChild(bFwd);
-
-    const time = document.createElement("div");
-    time.className = "time";
-    time.textContent = "0:00 / 0:00";
-
-    row.appendChild(btns);
-    row.appendChild(time);
-
-    controls.appendChild(progress);
-    controls.appendChild(row);
-
-    overlay.appendChild(header);
-    overlay.appendChild(body);
-    overlay.appendChild(controls);
-
-    // toast
-    const toastEl = document.createElement("div");
-    toastEl.className = "toast";
-
-    shadowRoot.appendChild(overlay);
-    shadowRoot.appendChild(toastEl);
-
-    ui.overlay = overlay;
-    ui.header = header;
-    ui.body = body;
-    ui.controls = controls;
-    ui.btnClose = close;
-    ui.btnPlay = bPlay;
-    ui.btnBack = bBack;
-    ui.btnFwd = bFwd;
-    ui.btnMute = bMute;
-    ui.time = time;
-    ui.progress = progress;
-    ui.progressFill = fill;
-    ui.toast = toastEl;
-
-    // Drag overlay by header
-    header.addEventListener("mousedown", (e) => {
-      if (e.button !== 0) return;
-      isDragging = true;
-      const rect = overlay.getBoundingClientRect();
-      dragStart = {
-        x: e.clientX,
-        y: e.clientY,
-        right: window.innerWidth - rect.right,
-        bottom: window.innerHeight - rect.bottom
-      };
-      e.preventDefault();
-    });
-
-    window.addEventListener("mousemove", (e) => {
-      if (!isDragging) return;
-      const dx = e.clientX - dragStart.x;
-      const dy = e.clientY - dragStart.y;
-      const newRight = Math.max(0, dragStart.right - dx);
-      const newBottom = Math.max(0, dragStart.bottom - dy);
-      overlay.style.right = `${newRight}px`;
-      overlay.style.bottom = `${newBottom}px`;
-    });
-
-    window.addEventListener("mouseup", () => {
-      if (!isDragging) return;
-      isDragging = false;
-      saveToSync({ vidliftMiniPos: { right: px(overlay.style.right), bottom: px(overlay.style.bottom) } });
-    });
+    overlay?.remove();
   }
 
-  function mkBtn(label, title) {
+  function mkBtn(inner, title, onClick) {
     const b = document.createElement("button");
-    b.className = "cbtn";
-    b.type = "button";
-    b.textContent = label;
+    b.className = "vl-btn";
     b.title = title;
+    b.innerHTML = inner;
+    b.addEventListener("click", onClick);
     return b;
   }
 
-  ////////////////////////////////////////////////////////
-  // 6) Player actions
-  ////////////////////////////////////////////////////////
-  function seekBy(delta) {
-    if (!currentVideo || !Number.isFinite(currentVideo.currentTime)) return;
-    const dur = Number.isFinite(currentVideo.duration) ? currentVideo.duration : null;
-    const next = Math.max(0, currentVideo.currentTime + delta);
-    currentVideo.currentTime = dur != null ? Math.min(dur, next) : next;
-    toast(delta > 0 ? `+${Math.abs(delta)}s` : `-${Math.abs(delta)}s`);
-  }
+  // ---------------------------------------------------------
+  // Drag (LEFT/TOP) — ONLY MOVE
+  // ---------------------------------------------------------
+  function makeDraggable(target, handle) {
+    let dragging = false;
+    let startX = 0, startY = 0;
+    let startLeft = 0, startTop = 0;
 
-  function togglePlay() {
-    if (!currentVideo) return;
-    if (currentVideo.paused) currentVideo.play().catch(() => {});
-    else currentVideo.pause();
-    syncPlayIcon();
-  }
+    handle.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      if (isNearBorder(target, e.clientX, e.clientY)) return;
 
-  function toggleMute() {
-    if (!currentVideo) return;
-    currentVideo.muted = !currentVideo.muted;
-    syncMuteIcon();
-  }
+      dragging = true;
 
-  function syncPlayIcon() {
-    if (!ui.btnPlay || !currentVideo) return;
-    ui.btnPlay.textContent = currentVideo.paused ? "▶" : "⏸";
-  }
+      const rect = target.getBoundingClientRect();
+      startX = e.clientX;
+      startY = e.clientY;
+      startLeft = rect.left;
+      startTop = rect.top;
 
-  function syncMuteIcon() {
-    if (!ui.btnMute || !currentVideo) return;
-    ui.btnMute.textContent = currentVideo.muted ? "🔇" : "🔊";
-  }
+      const onMove = (ev) => {
+        if (!dragging) return;
 
-  function restoreFromMini() {
-    stopUiLoop();
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
 
-    const overlay = ui.overlay;
-    if (!overlay || !currentVideo) {
-      // cleanup UI if any
-      cleanupUI();
-      return;
-    }
+        const left = Math.max(0, Math.round(startLeft + dx));
+        const top = Math.max(0, Math.round(startTop + dy));
 
-    const original = originalVideoMap.get(currentVideo);
-    if (original?.parent) {
-      if (original.nextSibling && original.parent.contains(original.nextSibling)) {
-        original.parent.insertBefore(currentVideo, original.nextSibling);
-      } else {
-        original.parent.appendChild(currentVideo);
-      }
+        target.style.left = `${left}px`;
+        target.style.top = `${top}px`;
+      };
 
-      if (original.style) currentVideo.setAttribute("style", original.style);
-      else currentVideo.removeAttribute("style");
-    }
+      const onUp = () => {
+        dragging = false;
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+      };
 
-    cleanupUI();
-  }
-
-  function cleanupUI() {
-    if (ui.overlay) ui.overlay.remove();
-    if (ui.toast) ui.toast.remove();
-    ui = {
-      overlay: null, header: null, body: null, controls: null,
-      btnClose: null, btnPlay: null, btnBack: null, btnFwd: null, btnMute: null,
-      time: null, progress: null, progressFill: null, toast: null
-    };
-  }
-
-  ////////////////////////////////////////////////////////
-  // 7) UI loop (progress/time)
-  ////////////////////////////////////////////////////////
-  function startUiLoop() {
-    stopUiLoop();
-    const loop = () => {
-      if (ui.overlay && currentVideo) {
-        // time
-        const cur = safeTime(currentVideo.currentTime);
-        const dur = safeTime(currentVideo.duration);
-        if (ui.time) ui.time.textContent = `${fmt(cur)} / ${fmt(dur)}`;
-
-        // progress
-        if (ui.progressFill && Number.isFinite(currentVideo.duration) && currentVideo.duration > 0) {
-          const p = (currentVideo.currentTime / currentVideo.duration) * 100;
-          ui.progressFill.style.width = `${Math.max(0, Math.min(100, p))}%`;
-        }
-
-        // icons
-        syncPlayIcon();
-        syncMuteIcon();
-      }
-      rafId = requestAnimationFrame(loop);
-    };
-    rafId = requestAnimationFrame(loop);
-  }
-
-  function stopUiLoop() {
-    if (rafId) cancelAnimationFrame(rafId);
-    rafId = null;
-  }
-
-  function safeTime(t) {
-    return Number.isFinite(t) && t >= 0 ? t : 0;
-  }
-  function fmt(sec) {
-    sec = Math.floor(sec);
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}:${String(s).padStart(2, "0")}`;
-  }
-
-  ////////////////////////////////////////////////////////
-  // 8) Toast
-  ////////////////////////////////////////////////////////
-  function toast(text) {
-    if (!shadowRoot) return;
-    // create if missing (in case mini not built yet)
-    if (!ui.toast) {
-      const t = document.createElement("div");
-      t.className = "toast";
-      shadowRoot.appendChild(t);
-      ui.toast = t;
-    }
-    const t = ui.toast;
-
-    // position near overlay if open, else top-right
-    let top = 18, right = 22;
-    if (ui.overlay) {
-      const r = ui.overlay.getBoundingClientRect();
-      top = Math.max(12, r.top + 12);
-      right = Math.max(12, window.innerWidth - r.right + 12);
-    }
-
-    t.style.top = `${top}px`;
-    t.style.right = `${right}px`;
-    t.textContent = text;
-
-    t.classList.add("show");
-    clearTimeout(t._tt);
-    t._tt = setTimeout(() => t.classList.remove("show"), 750);
-  }
-
-  ////////////////////////////////////////////////////////
-  // 9) Keyboard (works in overlay)
-  ////////////////////////////////////////////////////////
-  document.addEventListener(
-    "keydown",
-    (e) => {
-      if (isTyping(e.target)) return;
-
-      // Only when mini is open: J/L/K
-      if (mode === "mini" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const k = e.key.toLowerCase();
-        if (k === "j") { e.preventDefault(); seekBy(-CONFIG.seekSeconds); }
-        if (k === "l") { e.preventDefault(); seekBy(CONFIG.seekSeconds); }
-        if (k === "k") { e.preventDefault(); togglePlay(); }
-      }
-    },
-    true
-  );
-
-  function isTyping(target) {
-    if (!target) return false;
-    const tag = (target.tagName || "").toLowerCase();
-    return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
-  }
-
-  ////////////////////////////////////////////////////////
-  // 10) Optional: commands (si tu utilises background.js + manifest commands)
-  ////////////////////////////////////////////////////////
-  if (chrome?.runtime?.onMessage) {
-    chrome.runtime.onMessage.addListener((msg) => {
-      if (!msg || msg.type !== "VIDLIFT_CMD") return;
-      if (msg.command === "vidlift_toggle") toggleMini();
-      if (msg.command === "vidlift_seek_back_5") seekBy(-CONFIG.seekSeconds);
-      if (msg.command === "vidlift_seek_forward_5") seekBy(CONFIG.seekSeconds);
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+      e.preventDefault();
     });
   }
 
-  ////////////////////////////////////////////////////////
-  // utils storage
-  ////////////////////////////////////////////////////////
-  function saveToSync(obj) {
+  // ---------------------------------------------------------
+  // Resize by grabbing BORDER — ✅ LOCK ASPECT RATIO
+  // ---------------------------------------------------------
+  function isNearBorder(el, x, y) {
+    const r = el.getBoundingClientRect();
+    const e = CONFIG.resizeEdgePx;
+    const nearLeft = x >= r.left && x <= r.left + e;
+    const nearRight = x <= r.right && x >= r.right - e;
+    const nearTop = y >= r.top && y <= r.top + e;
+    const nearBottom = y <= r.bottom && y >= r.bottom - e;
+    return nearLeft || nearRight || nearTop || nearBottom;
+  }
+
+  function getResizeDir(el, x, y) {
+    const r = el.getBoundingClientRect();
+    const e = CONFIG.resizeEdgePx;
+
+    const left = x >= r.left && x <= r.left + e;
+    const right = x <= r.right && x >= r.right - e;
+    const top = y >= r.top && y <= r.top + e;
+    const bottom = y <= r.bottom && y >= r.bottom - e;
+
+    if (top && left) return "nw";
+    if (top && right) return "ne";
+    if (bottom && left) return "sw";
+    if (bottom && right) return "se";
+    if (top) return "n";
+    if (bottom) return "s";
+    if (left) return "w";
+    if (right) return "e";
+    return "";
+  }
+
+  function setCursorForDir(el, dir) {
+    const map = {
+      n: "ns-resize", s: "ns-resize",
+      e: "ew-resize", w: "ew-resize",
+      ne: "nesw-resize", sw: "nesw-resize",
+      nw: "nwse-resize", se: "nwse-resize"
+    };
+    el.style.cursor = map[dir] || "";
+  }
+
+  function makeResizableByBorder(target) {
+    if (target.__vlBorderResizeBound) return;
+    target.__vlBorderResizeBound = true;
+
+    let resizing = false;
+    let dir = "";
+    let startX = 0, startY = 0;
+    let startW = 0, startH = 0;
+    let startLeft = 0, startTop = 0;
+
+    target.addEventListener("mousemove", (e) => {
+      if (resizing) return;
+      const d = getResizeDir(target, e.clientX, e.clientY);
+      setCursorForDir(target, d);
+    });
+
+    target.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+
+      dir = getResizeDir(target, e.clientX, e.clientY);
+      if (!dir) return;
+
+      resizing = true;
+
+      startX = e.clientX;
+      startY = e.clientY;
+
+      const r = target.getBoundingClientRect();
+      startW = r.width;
+      startH = r.height;
+      startLeft = r.left;
+      startTop = r.top;
+
+      const onMove = (ev) => {
+        if (!resizing) return;
+
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+
+        const aspect = startW / startH; // ✅ ratio fixed
+
+        let w = startW, h = startH;
+        let left = startLeft, top = startTop;
+
+        // tentative resize
+        if (dir.includes("e")) w = Math.max(CONFIG.minWidth, Math.round(startW + dx));
+        if (dir.includes("w")) {
+          w = Math.max(CONFIG.minWidth, Math.round(startW - dx));
+          left = Math.max(0, Math.round(startLeft + dx));
+        }
+
+        if (dir.includes("s")) h = Math.max(CONFIG.minHeight, Math.round(startH + dy));
+        if (dir.includes("n")) {
+          h = Math.max(CONFIG.minHeight, Math.round(startH - dy));
+          top = Math.max(0, Math.round(startTop + dy));
+        }
+
+        // ✅ lock ratio: choose dominant axis
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+
+        if (absDx >= absDy) {
+          h = Math.max(CONFIG.minHeight, Math.round(w / aspect));
+          if (dir.includes("n")) top = Math.max(0, Math.round(startTop + (startH - h)));
+        } else {
+          w = Math.max(CONFIG.minWidth, Math.round(h * aspect));
+          if (dir.includes("w")) left = Math.max(0, Math.round(startLeft + (startW - w)));
+        }
+
+        target.style.width = `${w}px`;
+        target.style.height = `${h}px`;
+        target.style.left = `${left}px`;
+        target.style.top = `${top}px`;
+
+        uiSettings.width = w;
+        uiSettings.height = h;
+
+        vlApplyResponsiveScale(target);
+      };
+
+      const onUp = () => {
+        resizing = false;
+        dir = "";
+        saveUiSettings();
+        vlApplyResponsiveScale(target);
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+      };
+
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+  }
+
+  // ---------------------------------------------------------
+  // Icons
+  // ---------------------------------------------------------
+  function svgIcon(name) {
+    const common = `width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round"`;
+
+    if (name === "x") return `<svg ${common}><path d="M18 6 6 18"/><path d="M6 6l12 12"/></svg>`;
+    if (name === "sliders") return `<svg ${common}><path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M2 14h4"/><path d="M10 12h4"/><path d="M18 16h4"/></svg>`;
+    if (name === "back") return `<svg ${common}><path d="M11 19l-9-7 9-7v14z"/><path d="M22 19V5"/></svg>`;
+    if (name === "forward") return `<svg ${common}><path d="M13 5l9 7-9 7V5z"/><path d="M2 5v14"/></svg>`;
+
+    if (name === "play") return `<svg ${common}><path d="M8 5v14l11-7z"/></svg>`;
+    if (name === "pause") return `<svg ${common}><path d="M6 4h4v16H6z"/><path d="M14 4h4v16h-4z"/></svg>`;
+
+    if (name === "muted") return `<svg ${common}>
+      <path d="M11 5 6 9H2v6h4l5 4z"/>
+      <path d="M23 9l-6 6"/><path d="M17 9l6 6"/>
+    </svg>`;
+    if (name === "volume") return `<svg ${common}><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>`;
+
+    if (name === "speed") return `<svg ${common}><path d="M20 13a8 8 0 1 1-16 0"/><path d="M12 9v4l3 2"/></svg>`;
+    if (name === "pip") return `<svg ${common}><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M13 11h6v5h-6z"/></svg>`;
+    return "";
+  }
+
+  // ---------------------------------------------------------
+  // PiP robust
+  // ---------------------------------------------------------
+  let vlHadMiniBeforePip = false;
+
+  function vlOverlay() {
+    return document.getElementById(CONFIG.overlayId);
+  }
+  function vlShowOverlay() {
+    const ov = vlOverlay();
+    if (ov) ov.style.display = "block";
+  }
+  function vlHideOverlay() {
+    const ov = vlOverlay();
+    if (ov) ov.style.display = "none";
+  }
+
+  async function vlTryEnterPiP({ requirePlaying = false } = {}) {
     try {
-      if (!chrome?.storage?.sync) return;
-      chrome.storage.sync.set(obj);
+      if (!currentVideo) return { ok: false, reason: "NO_VIDEO" };
+
+      if (requirePlaying && (currentVideo.paused || currentVideo.ended)) {
+        return { ok: false, reason: "NOT_PLAYING" };
+      }
+
+      if (requirePlaying && !vlHasRecentUserActivation(8000)) {
+        return { ok: false, reason: "NO_RECENT_GESTURE" };
+      }
+
+      vlForceEnablePiP(currentVideo);
+
+      if (document.pictureInPictureElement) {
+        vlHideOverlay();
+        return { ok: true, already: true };
+      }
+
+      const ov = vlOverlay();
+      vlHadMiniBeforePip = !!(ov && ov.style.display !== "none");
+
+      if (!currentVideo.requestPictureInPicture) {
+        vlShowToast("PiP non supporté sur cette page.");
+        return { ok: false, reason: "PIP_UNSUPPORTED" };
+      }
+
+      await currentVideo.requestPictureInPicture();
+      vlHideOverlay();
+      mode = "pip";
+      return { ok: true };
+    } catch (e) {
+      console.warn("VidLift: PiP failed:", e);
+      vlShowToast("PiP refusé. Clique puis réessaie, sinon reste en pop-up.");
+      return { ok: false, reason: "PIP_FAILED" };
+    }
+  }
+
+  async function vlExitPiPIfAny() {
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
     } catch {}
   }
-  function px(v) {
-    const n = parseInt(String(v || "0").replace("px", ""), 10);
-    return Number.isFinite(n) ? n : 0;
+
+  function bindPiPEvents(video) {
+    if (!video || video.__vlPipBound) return;
+    video.__vlPipBound = true;
+
+    video.addEventListener("enterpictureinpicture", () => {
+      mode = "pip";
+      vlHideOverlay();
+    });
+
+    video.addEventListener("leavepictureinpicture", () => {
+      if (mode === "pip") mode = "normal";
+      if (vlHadMiniBeforePip) vlShowOverlay();
+    });
   }
+
+  // Messages from background/popup
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg?.type) return;
+
+    if (msg.type === "VIDLIFT_AUTO_PIP") {
+      if (shouldAutoPiPNow()) {
+        if (!vlHasRecentUserActivation(8000)) {
+          vlShowToast("Auto PiP : clique une fois sur la page puis change d’onglet.");
+        } else {
+          vlTryEnterPiP({ requirePlaying: true });
+        }
+      }
+    }
+
+    if (msg.type === "VIDLIFT_RETURN_MINI") {
+      vlExitPiPIfAny().finally(() => {
+        if (vlHadMiniBeforePip) vlShowOverlay();
+      });
+    }
+
+    if (msg.type === "VIDLIFT_FORCE_PIP_NOW") {
+      vlMarkUserActivation();
+      vlTryEnterPiP({ requirePlaying: false });
+    }
+  });
+
 })();

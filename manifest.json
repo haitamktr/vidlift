@@ -1,40 +1,54 @@
 {
   "manifest_version": 3,
   "name": "VidLift - Floating Video Pop-up",
-  "version": "1.2.1",
-  "description": "Mini-lecteur flottant premium (style identique) + raccourcis clavier fiables.",
+  "version": "1.4.1",
+  "description": "Mini-lecteur premium stable + resize + raccourcis + auto PiP (onglet / hors navigateur) + Buy Me a Coffee.",
   "icons": {
     "16": "assets/icons/icon16.png",
     "48": "assets/icons/icon48.png",
     "128": "assets/icons/icon128.png"
   },
-  "permissions": ["storage","tabs"],
-  "background": { "service_worker": "background.js" },
-  
-  "content_scripts": [
-    {
-      "matches": ["*://*/*"],
-      "js": ["content.js"],
-      "run_at": "document_idle",
-      "all_frames": true
-    }
-  ],
+
+  "permissions": ["storage", "tabs", "windows"],
+  "host_permissions": ["<all_urls>"],
+
   "action": {
     "default_popup": "popup/popup.html",
     "default_title": "VidLift"
   },
+
   "commands": {
     "vidlift_seek_back_5": {
       "suggested_key": { "default": "Alt+Shift+J" },
-      "description": "VidLift: Reculer de 5 secondes"
+      "description": "VidLift: Reculer de 5s"
     },
     "vidlift_seek_forward_5": {
       "suggested_key": { "default": "Alt+Shift+L" },
-      "description": "VidLift: Avancer de 5 secondes"
+      "description": "VidLift: Avancer de 5s"
     },
     "vidlift_toggle": {
       "suggested_key": { "default": "Alt+Shift+P" },
       "description": "VidLift: Ouvrir/Fermer le mini-player"
     }
-  }
+  },
+
+  "background": {
+    "service_worker": "background.js"
+  },
+
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+
+  "web_accessible_resources": [
+    {
+      "resources": ["player.html", "player.js", "player.css"],
+      "matches": ["<all_urls>"]
+    }
+  ]
 }

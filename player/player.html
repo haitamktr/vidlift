@@ -1,5 +1,102 @@
-<div class="pomodoro">
-  <span id="pomodoro-timer">25:00</span>
-  <button id="pomodoro-start">▶</button>
-  <button id="pomodoro-reset">⟲</button>
-</div>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>VidLift Player</title>
+  <link rel="stylesheet" href="player.css" />
+</head>
+
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">VL</div>
+        <div class="titles">
+          <div class="name">VidLift</div>
+          <div class="sub">Premium Window Player</div>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <button id="btnClose" class="iconbtn" title="Close" aria-label="Close">
+          <span class="ico">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M18 6L6 18"></path>
+              <path d="M6 6l12 12"></path>
+            </svg>
+          </span>
+        </button>
+      </div>
+    </header>
+
+    <main class="card">
+      <div class="status" id="status">Searching for video…</div>
+
+      <div class="progress">
+        <div class="time" id="time">0:00 / 0:00</div>
+        <input id="range" type="range" min="0" max="1000" value="0" />
+      </div>
+
+      <!-- ✅ Controls row -->
+      <div class="controls">
+        <!-- Play/Pause : 2 icônes, toggle via data-state -->
+        <button id="play" class="btn primary" title="Play" aria-label="Play">
+          <span class="ico ico-play">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M8 5v14l11-7z"></path>
+            </svg>
+          </span>
+          <span class="ico ico-pause">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M7 5h4v14H7z"></path>
+              <path d="M13 5h4v14h-4z"></path>
+            </svg>
+          </span>
+        </button>
+
+        <!-- Mute/Unmute : 2 icônes, toggle via data-state -->
+        <button id="mute" class="btn" title="Mute" aria-label="Mute">
+          <span class="ico ico-vol">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M11 5L6 9H2v6h4l5 4z"></path>
+              <path d="M15.5 8.5a5 5 0 0 1 0 7"></path>
+              <path d="M17.8 6.2a8 8 0 0 1 0 11.6"></path>
+            </svg>
+          </span>
+          <span class="ico ico-mute">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M11 5L6 9H2v6h4l5 4z"></path>
+              <path d="M16 9l6 6"></path>
+              <path d="M22 9l-6 6"></path>
+            </svg>
+          </span>
+        </button>
+
+        <div class="spacer"></div>
+
+        <button id="rate" class="pill" title="Speed" aria-label="Speed">
+          <span class="ico">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 2a10 10 0 1 0 10 10"></path>
+              <path d="M12 6v6l4 2"></path>
+            </svg>
+          </span>
+          <span id="rateText">1.0x</span>
+        </button>
+      </div>
+
+      <div class="row">
+        <label class="lab">Opacity</label>
+        <input id="opacity" type="range" min="0.5" max="1" step="0.01" value="0.92" />
+      </div>
+    </main>
+
+    <footer class="hint">
+      This window stays visible when you switch tabs.
+    </footer>
+  </div>
+
+  <script src="player.js"></script>
+</body>
+</html>
