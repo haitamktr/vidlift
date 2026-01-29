@@ -1,13 +1,9 @@
-// content.js — VidLift (Final) ✅
-// - Mini overlay premium (same design)
-// - Auto PiP when leaving tab/page ONLY if video is playing
-// - YouTube "leave page" fix: visibilitychange + pagehide triggers
-// - TikTok/Shorts: ArrowDown/ArrowUp scroll when overlay is open (no broken buttons)
-// - Resize by grabbing BORDER (no visible handles)
-// - IMPORTANT: overlay anchored with LEFT/TOP so resizing grows in the same direction
-// - ✅ Buttons auto-change based on: paused/playing + muted/unmuted (+ speed sync)
-// - ✅ ALL BUTTONS SCALE with overlay size (controls + header actions)
-// - ✅ Aspect ratio LOCK during resize (overlay keeps same shape)
+// content.js — VidLift (Full ✅)
+// Premium mini overlay + PiP logic
+// ✅ Global enable + per-site disable works
+// ✅ Live reacts to settings changes
+// ✅ AutoPiP only when enabled + not disabled on this host
+// ✅ Fix: YouTube same <video> element changes aspect (watcher + debounce + resize/meta)
 
 console.log("VidLift: content.js injected on", window.location.href);
 
@@ -21,27 +17,108 @@ console.log("VidLift: content.js injected on", window.location.href);
     minWidth: 260,
     minHeight: 160,
     defaultOpacity: 0.92,
-    resizeEdgePx: 10
+    resizeEdgePx: 10,
+    pomoWidgetId: "vidlift-pomo-widget",
   };
 
+  // ----------------------------
+  // Settings gate (IMPORTANT ✅)
+  // ----------------------------
+  const HOST = location.hostname;
+
+  let gate = {
+    vidliftEnableGlobal: true,
+    vidliftDisabledHosts: [],
+  };
+
+  function isEnabledOnThisSite() {
+    if (!gate.vidliftEnableGlobal) return false;
+    const list = Array.isArray(gate.vidliftDisabledHosts) ? gate.vidliftDisabledHosts : [];
+    return !list.includes(HOST);
+  }
+
+  function removeInjectedUI() {
+    try { document.getElementById(CONFIG.buttonId)?.remove(); } catch {}
+    try { document.getElementById(CONFIG.overlayId)?.remove(); } catch {}
+  }
+
+  function applyGateNow() {
+    if (!isEnabledOnThisSite()) {
+      removeInjectedUI();
+      currentVideo = null;
+      mode = "normal";
+      stopScanner();
+      vlStopAspectWatcher();
+    }
+  }
+
+  function loadGate(cb) {
+    try {
+      chrome.storage.sync.get(
+        { vidliftEnableGlobal: true, vidliftDisabledHosts: [] },
+        (s) => {
+          gate.vidliftEnableGlobal = !!s.vidliftEnableGlobal;
+          gate.vidliftDisabledHosts = Array.isArray(s.vidliftDisabledHosts) ? s.vidliftDisabledHosts : [];
+          applyGateNow();
+          cb?.();
+        }
+      );
+    } catch {
+      cb?.();
+    }
+  }
+
+  try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "sync") return;
+      if (changes.vidliftPomodoroEnabled) {
+         runtimeSettings.vidliftPomodoroEnabled = !!changes.vidliftPomodoroEnabled.newValue;
+            applyModeFromSettings();
+      }
+      if (changes.vidliftEnableGlobal) {
+        gate.vidliftEnableGlobal = !!changes.vidliftEnableGlobal.newValue;
+      }
+      if (changes.vidliftDisabledHosts) {
+        gate.vidliftDisabledHosts = Array.isArray(changes.vidliftDisabledHosts.newValue)
+          ? changes.vidliftDisabledHosts.newValue
+          : [];
+      }
+      applyGateNow();
+      updateScannerFromGate();
+    });
+  } catch {}
+
+  // ---------------------------------------------------------
+  // Core state
+  // ---------------------------------------------------------
   let currentVideo = null;
   let mode = "normal"; // normal | mini | pip
   const originalVideoMap = new WeakMap();
 
+  let vlCurrentAspect = CONFIG.defaultWidth / CONFIG.defaultHeight;
+
   let uiSettings = {
     width: CONFIG.defaultWidth,
     height: CONFIG.defaultHeight,
-    opacity: CONFIG.defaultOpacity
+    opacity: CONFIG.defaultOpacity,
+    autoFit: true, // ✅ new
   };
 
-  // ---------------------------------------------------------
+  // Fit debounce + watcher + last dims
+  let vlFitTimer = null;
+  let vlAspectWatchTimer = null;
+  let vlLastAspect = 0;
+  let vlLastVideoW = 0;
+  let vlLastVideoH = 0;
+
   // Runtime settings (from popup/background)
-  // ---------------------------------------------------------
   let runtimeSettings = {
-    vidliftDefaultMode: "pip",              // pip | mini
-    vidliftAutoPiPOnTabChange: true,        // used as global autoPiP enable
-    vidliftReturnToMiniOnFocus: true
-  };
+  vidliftDefaultMode: "pip",
+  vidliftAutoPiPOnTabChange: true,
+  vidliftReturnToMiniOnFocus: true,
+  vidliftAutoPiPOnBrowserBlur: false,
+  vidliftPomodoroEnabled: false, // ✅ AJOUT
+};
 
   function loadRuntimeSettings() {
     try {
@@ -49,7 +126,9 @@ console.log("VidLift: content.js injected on", window.location.href);
         {
           vidliftDefaultMode: "pip",
           vidliftAutoPiPOnTabChange: true,
-          vidliftReturnToMiniOnFocus: true
+          vidliftReturnToMiniOnFocus: true,
+          vidliftAutoPiPOnBrowserBlur: false,
+          vidliftPomodoroEnabled: false, // ✅ AJOUT
         },
         (s) => { runtimeSettings = { ...runtimeSettings, ...s }; }
       );
@@ -60,8 +139,20 @@ console.log("VidLift: content.js injected on", window.location.href);
   try {
     chrome.storage?.onChanged?.addListener((changes, area) => {
       if (area !== "sync") return;
-      for (const k of ["vidliftDefaultMode","vidliftAutoPiPOnTabChange","vidliftReturnToMiniOnFocus"]) {
-        if (changes[k]) runtimeSettings[k] = changes[k].newValue;
+
+      if (changes.vidliftDefaultMode) {
+        runtimeSettings.vidliftDefaultMode = changes.vidliftDefaultMode.newValue;
+        applyModeFromSettings();
+        updateScannerFromGate();
+      }
+      if (changes.vidliftAutoPiPOnTabChange) {
+        runtimeSettings.vidliftAutoPiPOnTabChange = changes.vidliftAutoPiPOnTabChange.newValue;
+      }
+      if (changes.vidliftReturnToMiniOnFocus) {
+        runtimeSettings.vidliftReturnToMiniOnFocus = changes.vidliftReturnToMiniOnFocus.newValue;
+      }
+      if (changes.vidliftAutoPiPOnBrowserBlur) {
+        runtimeSettings.vidliftAutoPiPOnBrowserBlur = changes.vidliftAutoPiPOnBrowserBlur.newValue;
       }
     });
   } catch {}
@@ -101,7 +192,7 @@ console.log("VidLift: content.js injected on", window.location.href);
           boxShadow: "0 18px 50px rgba(0,0,0,.45)",
           backdropFilter: "blur(14px)",
           WebkitBackdropFilter: "blur(14px)",
-          maxWidth: "360px"
+          maxWidth: "360px",
         });
         document.body.appendChild(vlToastEl);
       }
@@ -131,7 +222,6 @@ console.log("VidLift: content.js injected on", window.location.href);
     return !!v && (v.muted || v.volume === 0);
   }
 
-  // TikTok sometimes disables PiP
   function vlForceEnablePiP(video) {
     try {
       video.removeAttribute?.("disablepictureinpicture");
@@ -165,6 +255,263 @@ console.log("VidLift: content.js injected on", window.location.href);
   }
 
   // ---------------------------------------------------------
+  // Pomodoro state + storage
+  // ---------------------------------------------------------
+  let pomo = {
+  workMin: 25,
+  breakMin: 5,
+  running: false,
+  onBreak: false,
+  endsAt: 0,
+  remainingMs: 0,   // ✅ NOUVEAU
+  tickTimer: null,
+};
+
+  function loadPomoSettings(cb) {
+    try {
+      chrome.storage.sync.get(
+        { vidliftPomoWorkMin: 25, vidliftPomoBreakMin: 5 },
+        (s) => {
+          pomo.workMin = Number(s.vidliftPomoWorkMin) || 25;
+          pomo.breakMin = Number(s.vidliftPomoBreakMin) || 5;
+          cb?.();
+        }
+      );
+    } catch { cb?.(); }
+  }
+
+  function savePomoSettings() {
+    try {
+      chrome.storage.sync.set({
+        vidliftPomoWorkMin: pomo.workMin,
+        vidliftPomoBreakMin: pomo.breakMin,
+      });
+    } catch {}
+  }
+
+  function vlFormatMMSS(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function vlRenderPomoWidget() {
+    const w = document.getElementById(CONFIG.pomoWidgetId);
+    if (!w) return;
+
+    const phase = w.querySelector("#vlPomoPhase");
+    const timeEl = w.querySelector("#vlPomoTime");
+    const startBtn = w.querySelector("#vlPomoStart");
+
+    phase.textContent = pomo.onBreak ? "BREAK" : "WORK";
+
+    const now = Date.now();
+    const remaining = pomo.running
+      ? (pomo.endsAt - now)
+      : (pomo.onBreak ? pomo.breakMin * 60 * 1000 : pomo.workMin * 60 * 1000);
+
+    timeEl.textContent = vlFormatMMSS(remaining);
+
+    startBtn.innerHTML = pomo.running
+      ? `${svgIcon("pause")} <span>Pause</span>`
+      : `${svgIcon("play")} <span>Start</span>`;
+
+    // update chip
+    const ov = document.getElementById(CONFIG.overlayId);
+    const chip = ov?.querySelector('[data-vl="pomoChip"] span');
+    if (chip) chip.textContent = vlFormatMMSS(remaining);
+  }
+
+  function vlRenderPomo() {
+    vlRenderPomoWidget();
+  }
+
+  function vlTickPomo() {
+    if (!pomo.running) return;
+
+    const now = Date.now();
+    if (now >= pomo.endsAt) {
+      pomo.onBreak = !pomo.onBreak;
+      const dur = (pomo.onBreak ? pomo.breakMin : pomo.workMin) * 60 * 1000;
+      pomo.endsAt = Date.now() + dur;
+      vlShowToast(pomo.onBreak ? "Break time ✅" : "Focus time ✅");
+    }
+    vlRenderPomo();
+  }
+
+  function vlStartPomo() {
+  if (pomo.running) return;
+
+  const dur = pomo.remainingMs > 0
+    ? pomo.remainingMs
+    : (pomo.onBreak ? pomo.breakMin : pomo.workMin) * 60 * 1000;
+
+  pomo.endsAt = Date.now() + dur;
+  pomo.running = true;
+  pomo.remainingMs = 0;
+
+  clearInterval(pomo.tickTimer);
+  pomo.tickTimer = setInterval(vlTickPomo, 250);
+
+  vlRenderPomo();
+}
+
+  function vlPausePomo() {
+  if (!pomo.running) return;
+
+  pomo.remainingMs = Math.max(0, pomo.endsAt - Date.now());
+  pomo.running = false;
+  pomo.endsAt = 0;
+
+  clearInterval(pomo.tickTimer);
+  pomo.tickTimer = null;
+
+  vlRenderPomo();
+}
+
+  function vlResetPomo() {
+    pomo.running = false;
+    pomo.onBreak = false;
+    pomo.endsAt = 0;
+    if (pomo.tickTimer) clearInterval(pomo.tickTimer);
+    pomo.tickTimer = null;
+    vlRenderPomo();
+  }
+
+  function vlStopPomo() {
+    if (pomo.tickTimer) clearInterval(pomo.tickTimer);
+    pomo.tickTimer = null;
+    pomo.running = false;
+    pomo.endsAt = 0;
+  }
+
+  function vlShowPomoWidget(show) {
+    const w = document.getElementById(CONFIG.pomoWidgetId);
+    if (!w) return;
+    w.style.display = show ? "block" : "none";
+  }
+
+  function vlEnsurePomoWidget() {
+    const overlay = document.getElementById(CONFIG.overlayId);
+    if (!overlay) return null;
+
+    injectPremiumStyles();
+
+    let w = document.getElementById(CONFIG.pomoWidgetId);
+    if (w) return w;
+
+    w = document.createElement("div");
+    w.id = CONFIG.pomoWidgetId;
+
+    Object.assign(w.style, {
+      position: "absolute",
+      right: "12px",
+      top: "52px",
+      zIndex: "7",
+      width: "170px",
+      borderRadius: "14px",
+      border: "1px solid rgba(255,255,255,.12)",
+      background: "rgba(2,6,23,.55)",
+      backdropFilter: "blur(16px)",
+      WebkitBackdropFilter: "blur(16px)",
+      color: "rgba(255,255,255,.92)",
+      padding: "10px",
+      display: "none",
+    });
+
+    w.innerHTML = `
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+        <div style="font:900 11px system-ui; opacity:.9;" id="vlPomoPhase">WORK</div>
+        <button class="vl-iconbtn" id="vlPomoClose" title="Masquer" style="width:26px;height:26px;border-radius:10px;">
+          ${svgIcon("x")}
+        </button>
+      </div>
+
+      <div style="margin-top:6px; font:950 28px/1 system-ui; letter-spacing:-.02em;" id="vlPomoTime">25:00</div>
+
+      <div style="margin-top:8px; display:flex; gap:8px; align-items:center; justify-content:space-between;">
+        <div style="font:800 11px system-ui; color: rgba(255,255,255,.75);">Work</div>
+        <select id="vlPomoWork" style="width:76px; background:rgba(255,255,255,.06); color:rgba(255,255,255,.92); border:1px solid rgba(255,255,255,.12); border-radius:10px; padding:6px;">
+          <option value="25" style="color:#0b1220;background:#ffffff;">25</option>
+          <option value="30" style="color:#0b1220;background:#ffffff;">30</option>
+          <option value="45" style="color:#0b1220;background:#ffffff;">45</option>
+          <option value="50" style="color:#0b1220;background:#ffffff;">50</option>
+        </select>
+      </div>
+
+      <div style="margin-top:8px; display:flex; gap:8px; align-items:center; justify-content:space-between;">
+        <div style="font:800 11px system-ui; color: rgba(255,255,255,.75);">Break</div>
+        <select id="vlPomoBreak" style="width:76px; background:rgba(255,255,255,.06); color:rgba(255,255,255,.92); border:1px solid rgba(255,255,255,.12); border-radius:10px; padding:6px;">
+          <option value="5" style="color:#0b1220;background:#ffffff;">5</option>
+          <option value="10" style="color:#0b1220;background:#ffffff;">10</option>
+          <option value="15" style="color:#0b1220;background:#ffffff;">15</option>
+        </select>
+      </div>
+
+      <div style="margin-top:10px; display:flex; gap:8px; justify-content:center;">
+        <button class="vl-pill" id="vlPomoStart">${svgIcon("play")} <span>Start</span></button>
+        <button class="vl-pill" id="vlPomoReset">${svgIcon("sliders")} <span>Reset</span></button>
+      </div>
+    `;
+
+    overlay.querySelector(".vl-body")?.appendChild(w);
+
+    const selW = w.querySelector("#vlPomoWork");
+    const selB = w.querySelector("#vlPomoBreak");
+    selW.value = String(pomo.workMin);
+    selB.value = String(pomo.breakMin);
+
+    selW.addEventListener("change", () => {
+      pomo.workMin = Number(selW.value) || 25;
+      savePomoSettings();
+      vlResetPomo();
+    });
+
+    selB.addEventListener("change", () => {
+      pomo.breakMin = Number(selB.value) || 5;
+      savePomoSettings();
+      vlResetPomo();
+    });
+
+    w.querySelector("#vlPomoClose").addEventListener("click", () => {
+      vlShowPomoWidget(false);
+    });
+
+    w.querySelector("#vlPomoStart").addEventListener("click", () => {
+      vlMarkUserActivation();
+      if (pomo.running) vlPausePomo();
+      else vlStartPomo();
+    });
+
+    w.querySelector("#vlPomoReset").addEventListener("click", () => {
+      vlMarkUserActivation();
+      vlResetPomo();
+    });
+
+    vlRenderPomoWidget();
+    return w;
+  }
+
+  // ---------------------------------------------------------
+  // Mode from settings (pomo needs mini overlay + widget)
+  // ---------------------------------------------------------
+  let vlWantPomoAutoOpen = false;
+
+  function applyModeFromSettings() {
+  // Pomodoro = option, pas un mode
+  if (runtimeSettings.vidliftPomodoroEnabled) {
+    if (currentVideo) {
+      vlEnsurePomoWidget();
+      vlShowPomoWidget(true);
+    }
+  } else {
+    vlShowPomoWidget(false);
+    vlStopPomo();
+  }
+}
+
+  // ---------------------------------------------------------
   // Storage (UI size)
   // ---------------------------------------------------------
   function loadUiSettings(cb) {
@@ -173,7 +520,7 @@ console.log("VidLift: content.js injected on", window.location.href);
         {
           vidliftMiniWidth: CONFIG.defaultWidth,
           vidliftMiniHeight: CONFIG.defaultHeight,
-          vidliftMiniOpacity: CONFIG.defaultOpacity
+          vidliftMiniOpacity: CONFIG.defaultOpacity,
         },
         (data) => {
           uiSettings.width = Number(data.vidliftMiniWidth) || CONFIG.defaultWidth;
@@ -183,22 +530,21 @@ console.log("VidLift: content.js injected on", window.location.href);
           cb?.();
         }
       );
-    } catch {
-      cb?.();
-    }
+    } catch { cb?.(); }
   }
+
   function saveUiSettings() {
     try {
       chrome.storage?.sync?.set({
         vidliftMiniWidth: uiSettings.width,
         vidliftMiniHeight: uiSettings.height,
-        vidliftMiniOpacity: uiSettings.opacity
+        vidliftMiniOpacity: uiSettings.opacity,
       });
     } catch {}
   }
 
   // ---------------------------------------------------------
-  // ✅ Responsive scaling of all buttons based on overlay size
+  // Responsive scaling of all buttons based on overlay size
   // ---------------------------------------------------------
   function vlApplyResponsiveScale(overlay) {
     if (!overlay) return;
@@ -207,13 +553,9 @@ console.log("VidLift: content.js injected on", window.location.href);
     const scaleW = r.width / CONFIG.defaultWidth;
     const scaleH = r.height / CONFIG.defaultHeight;
 
-    // clamp to keep UI readable (smaller)
     const s = Math.max(0.70, Math.min(1.15, (scaleW + scaleH) / 2));
-
-    // compact mode: when overlay is small, hide pill text to prevent overflow
     overlay.classList.toggle("vl-compact", r.width < 360);
 
-    // smaller base sizes
     const btn = Math.round(30 * s);
     const pill = btn;
     const icon = Math.round(16 * s);
@@ -235,7 +577,7 @@ console.log("VidLift: content.js injected on", window.location.href);
   }
 
   // ---------------------------------------------------------
-  // Premium CSS (same design) + ✅ uses CSS vars for scaling
+  // Premium CSS injection
   // ---------------------------------------------------------
   let premiumCssInjected = false;
   function injectPremiumStyles() {
@@ -251,7 +593,6 @@ console.log("VidLift: content.js injected on", window.location.href);
         --vl-shadow: 0 18px 60px rgba(0,0,0,.45);
         --vl-radius: 18px;
 
-        /* base sizes (overridden per overlay by vlApplyResponsiveScale) */
         --vl-btn: 34px;
         --vl-pill: 34px;
         --vl-pad: 10px;
@@ -263,7 +604,6 @@ console.log("VidLift: content.js injected on", window.location.href);
         --vl-head-title: 12px;
       }
 
-      /* box sizing safety */
       #${CONFIG.overlayId}, #${CONFIG.overlayId} *{ box-sizing: border-box; }
 
       #${CONFIG.overlayId}{
@@ -322,7 +662,6 @@ console.log("VidLift: content.js injected on", window.location.href);
         background: rgba(0,0,0,.35);
       }
 
-      /* controls: wrap + never overflow */
       .vl-controls{
         position:absolute; left:12px; right:12px; bottom:12px;
         display:flex;
@@ -387,7 +726,6 @@ console.log("VidLift: content.js injected on", window.location.href);
         border-color: rgba(255,255,255,.18);
       }
 
-      /* compact: hide pill text to avoid overflow */
       #${CONFIG.overlayId}.vl-compact .vl-pill span{ display:none; }
       #${CONFIG.overlayId}.vl-compact .vl-pill{ padding: 0 8px; }
 
@@ -421,44 +759,151 @@ console.log("VidLift: content.js injected on", window.location.href);
   }
 
   // ---------------------------------------------------------
+  // Fit overlay to current video's aspect ratio (AUTO) — STABLE
+  // ---------------------------------------------------------
+  function vlUpdateAspectFromVideo(video) {
+    if (!video) return false;
+
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+    if (!vw || !vh) return false;
+
+    const changed = (vw !== vlLastVideoW) || (vh !== vlLastVideoH);
+    vlLastVideoW = vw;
+    vlLastVideoH = vh;
+
+    const aspect = vw / vh;
+    vlCurrentAspect = aspect;
+    return changed;
+  }
+
+  function vlFitOverlayToVideo(video, { force = false } = {}) {
+    const overlay = document.getElementById(CONFIG.overlayId);
+    if (!overlay || !video) return;
+
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+    if (!vw || !vh) return;
+
+    const aspect = vw / vh;
+
+    if (!force && vlLastAspect && Math.abs(aspect - vlLastAspect) < 0.03) return;
+
+    vlLastAspect = aspect;
+    vlCurrentAspect = aspect;
+
+    const baseW = Math.min(Math.round(window.innerWidth * 0.42), uiSettings.width || CONFIG.defaultWidth);
+    let w = Math.max(CONFIG.minWidth, baseW);
+    let h = Math.round(w / aspect);
+
+    const maxH = Math.round(window.innerHeight * 0.62);
+    if (h > maxH) { h = maxH; w = Math.round(h * aspect); }
+
+    const maxW = Math.round(window.innerWidth * 0.55);
+    if (w > maxW) { w = maxW; h = Math.round(w / aspect); }
+
+    overlay.style.width = w + "px";
+    overlay.style.height = h + "px";
+
+    uiSettings.width = w;
+    uiSettings.height = h;
+
+    vlApplyResponsiveScale(overlay);
+    saveUiSettings();
+  }
+
+  function vlScheduleFit(video, { force = false } = {}) {
+    if (!uiSettings.autoFit) return;
+    clearTimeout(vlFitTimer);
+    vlFitTimer = setTimeout(() => {
+      vlFitOverlayToVideo(video, { force });
+    }, 120);
+  }
+
+  function vlStartAspectWatcher(video) {
+    vlStopAspectWatcher();
+    if (!video) return;
+
+    vlAspectWatchTimer = setInterval(() => {
+      if (mode !== "mini") return;
+      const overlay = document.getElementById(CONFIG.overlayId);
+      if (!overlay) return;
+
+      const vw = video.videoWidth || 0;
+      const vh = video.videoHeight || 0;
+      if (!vw || !vh) return;
+
+      const aspect = vw / vh;
+
+      if (vlLastAspect && Math.abs(aspect - vlLastAspect) < 0.02) return;
+
+      vlLastAspect = aspect;
+      vlCurrentAspect = aspect;
+
+      vlScheduleFit(video, { force: true });
+    }, 250);
+  }
+
+  function vlStopAspectWatcher() {
+    if (vlAspectWatchTimer) clearInterval(vlAspectWatchTimer);
+    vlAspectWatchTimer = null;
+  }
+
+  function bindMetaResize(video) {
+    if (!video || video.__vlMetaBound) return;
+    video.__vlMetaBound = true;
+
+    const onChange = () => {
+      if (mode !== "mini") return;
+      const overlay = document.getElementById(CONFIG.overlayId);
+      if (!overlay) return;
+      vlScheduleFit(video);
+    };
+
+    video.addEventListener("loadedmetadata", onChange, { passive: true });
+    video.addEventListener("resize", onChange, { passive: true });
+  }
+
+  // ---------------------------------------------------------
   // Auto PiP when leaving tab/page
   // ---------------------------------------------------------
   function shouldAutoPiPNow() {
     return (
+      isEnabledOnThisSite() &&
       runtimeSettings.vidliftDefaultMode === "pip" &&
+      runtimeSettings.vidliftDefaultMode !== "pomo" &&
       !!runtimeSettings.vidliftAutoPiPOnTabChange &&
-      mode === "mini" &&
       !!currentVideo &&
-      isVideoPlaying(currentVideo)
+      isVideoPlaying(currentVideo) &&
+      !document.pictureInPictureElement
     );
   }
 
   function handleLeavePageTryPiP() {
-  if (!shouldAutoPiPNow()) return;
+    if (!shouldAutoPiPNow()) return;
 
-  // ✅ Important: PiP doit être déclenché juste après un geste utilisateur récent
-  if (!vlHasRecentUserActivation(12000)) {
-    vlShowToast("Auto PiP : clique une fois sur la page puis quitte l’onglet/la page.");
-    return;
+    if (!vlHasRecentUserActivation(12000)) {
+      vlShowToast("Auto PiP : clique une fois sur la page puis quitte l’onglet/la page.");
+      return;
+    }
+
+    setTimeout(() => {
+      vlTryEnterPiP({ requirePlaying: true }).then((res) => {
+        if (!res?.ok) {
+          setTimeout(() => vlTryEnterPiP({ requirePlaying: true }), 120);
+        }
+      });
+    }, 30);
   }
 
-  // ✅ Try with a tiny delay (helps YouTube / pagehide timing)
-  setTimeout(() => {
-    vlTryEnterPiP({ requirePlaying: true }).then((res) => {
-      // ✅ one retry (some sites delay video readiness)
-      if (!res?.ok) {
-        setTimeout(() => vlTryEnterPiP({ requirePlaying: true }), 120);
-      }
-    });
-  }, 30);
-}
-
+  window.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") handleLeavePageTryPiP();
+  });
 
   window.addEventListener("blur", () => {
-  // parfois plus fiable que visibilitychange
-  if (document.visibilityState === "hidden") handleLeavePageTryPiP();
-});
-
+    if (!runtimeSettings.vidliftAutoPiPOnBrowserBlur) return;
+    handleLeavePageTryPiP();
+  });
 
   // ---------------------------------------------------------
   // TikTok/Shorts: ArrowDown / ArrowUp scroll only while overlay exists
@@ -485,31 +930,131 @@ console.log("VidLift: content.js injected on", window.location.href);
   }, { capture: true });
 
   // ---------------------------------------------------------
-  // Start scanning
+  // Start scanning ONLY after gate + ui settings loaded ✅
   // ---------------------------------------------------------
-  loadUiSettings(() => {
-    scanForVideo();
-    setInterval(scanForVideo, CONFIG.scanIntervalMs);
-  });
+  let scanTimer = null;
 
+  function startScanner() {
+    if (scanTimer) return;
+    scanForVideo();
+    scanTimer = setInterval(scanForVideo, CONFIG.scanIntervalMs);
+  }
+
+  function stopScanner() {
+    if (scanTimer) clearInterval(scanTimer);
+    scanTimer = null;
+  }
+
+  function updateScannerFromGate() {
+  if (isEnabledOnThisSite()) startScanner();
+  else stopScanner();
+  }
+
+  // ---------------------------------------------------------
+  // Scan & attach
+  // ---------------------------------------------------------
   function scanForVideo() {
+    if (!isEnabledOnThisSite()) return;
+
     const videos = Array.from(document.querySelectorAll("video"));
     if (!videos.length) return;
 
     const best = pickBestVideo(videos);
-    if (best && best !== currentVideo) {
-      currentVideo = best;
+    if (!best) return;
 
-      vlForceEnablePiP(currentVideo);
-      currentVideo.addEventListener("loadedmetadata", () => vlForceEnablePiP(currentVideo), { once: true });
-
-      bindPiPEvents(currentVideo);
-      bindStateEvents(currentVideo);
-      bindOverlayShortcuts(currentVideo);
-
-      ensureButtonExists();
-      vlUpdateOverlayButtons();
+    // ✅ same element (YouTube) can change content/ratio without changing <video>
+    if (best === currentVideo) {
+      if (vlUpdateAspectFromVideo(currentVideo)) {
+        if (mode === "mini") {
+          bindMetaResize(currentVideo);
+          vlScheduleFit(currentVideo, { force: true });
+          vlStartAspectWatcher(currentVideo);
+        }
+      }
+      return;
     }
+
+    // ============================
+    // 🔁 New video detected
+    // ============================
+    currentVideo = best;
+
+    bindMetaResize(currentVideo);
+    vlUpdateAspectFromVideo(currentVideo);
+
+    currentVideo.addEventListener("loadedmetadata", () => {
+      vlUpdateAspectFromVideo(currentVideo);
+      if (mode === "mini") vlScheduleFit(currentVideo, { force: true });
+    }, { passive: true });
+
+    // If overlay open -> swap video into overlay
+    const overlay = document.getElementById(CONFIG.overlayId);
+    if (overlay) {
+      const body = overlay.querySelector(".vl-body");
+      if (body) {
+        const oldInOverlay = body.querySelector("video");
+
+        // put old back
+        if (oldInOverlay && oldInOverlay !== currentVideo) {
+          try {
+            const original = originalVideoMap.get(oldInOverlay);
+            if (original?.parent) {
+              if (original.nextSibling && original.parent.contains(original.nextSibling)) {
+                original.parent.insertBefore(oldInOverlay, original.nextSibling);
+              } else {
+                original.parent.appendChild(oldInOverlay);
+              }
+              original.style ? oldInOverlay.setAttribute("style", original.style) : oldInOverlay.removeAttribute("style");
+            }
+          } catch {}
+        }
+
+        if (!originalVideoMap.has(currentVideo)) {
+          originalVideoMap.set(currentVideo, {
+            parent: currentVideo.parentNode,
+            nextSibling: currentVideo.nextSibling,
+            style: currentVideo.getAttribute("style") || "",
+          });
+        }
+
+        body.insertBefore(currentVideo, body.firstChild);
+        Object.assign(currentVideo.style, {
+          width: "100%",
+          height: "100%",
+          objectFit: "contain",
+          objectPosition: "center",
+          background: "black",
+        });
+
+        if (mode === "mini") {
+          uiSettings.autoFit = true;
+          vlStartAspectWatcher(currentVideo);
+          vlScheduleFit(currentVideo, { force: true });
+        }
+      }
+    }
+
+    // Pomodoro auto-open
+    if (runtimeSettings.vidliftPomodoroEnabled) {
+  if (currentVideo) {
+    enterMiniPlayer();      // PiP/Mini normal
+    vlEnsurePomoWidget();   // widget
+    vlShowPomoWidget(true);
+  }
+} else {
+  vlShowPomoWidget(false);
+}
+
+    // Bindings
+    vlForceEnablePiP(currentVideo);
+    currentVideo.addEventListener("loadedmetadata", () => vlForceEnablePiP(currentVideo), { passive: true });
+
+    bindPiPEvents(currentVideo);
+    bindStateEvents(currentVideo);
+    bindOverlayShortcuts(currentVideo);
+
+    ensureButtonExists();
+    vlUpdateOverlayButtons();
   }
 
   // ---------------------------------------------------------
@@ -589,10 +1134,7 @@ console.log("VidLift: content.js injected on", window.location.href);
         if (x < rect.width / 2) {
           video.currentTime = Math.max(0, video.currentTime - 5);
         } else {
-          video.currentTime = Math.min(
-            (video.duration || video.currentTime + 5),
-            video.currentTime + 5
-          );
+          video.currentTime = Math.min((video.duration || video.currentTime + 5), video.currentTime + 5);
         }
       }
       lastClick = now;
@@ -603,6 +1145,7 @@ console.log("VidLift: content.js injected on", window.location.href);
   // Floating button
   // ---------------------------------------------------------
   function ensureButtonExists() {
+    if (!isEnabledOnThisSite()) return;
     if (!currentVideo) return;
     if (document.getElementById(CONFIG.buttonId)) return;
 
@@ -635,7 +1178,7 @@ console.log("VidLift: content.js injected on", window.location.href);
       display: "grid",
       placeItems: "center",
       opacity: "0.98",
-      transition: "transform 0.16s ease, box-shadow 0.16s ease, filter .16s ease"
+      transition: "transform 0.16s ease, box-shadow 0.16s ease, filter .16s ease",
     });
 
     btn.querySelector("svg").style.width = "20px";
@@ -653,6 +1196,7 @@ console.log("VidLift: content.js injected on", window.location.href);
     });
 
     btn.addEventListener("click", () => {
+      if (!isEnabledOnThisSite()) return;
       vlMarkUserActivation();
       if (!currentVideo) return;
 
@@ -662,7 +1206,6 @@ console.log("VidLift: content.js injected on", window.location.href);
         return;
       }
       enterMiniPlayer();
-      mode = "normal";
     });
 
     document.body.appendChild(btn);
@@ -672,11 +1215,14 @@ console.log("VidLift: content.js injected on", window.location.href);
   // Mini overlay
   // ---------------------------------------------------------
   function enterMiniPlayer() {
+    if (!isEnabledOnThisSite()) return;
     if (!currentVideo) return;
+
     vlMarkUserActivation();
     injectPremiumStyles();
     bindPiPEvents(currentVideo);
     bindStateEvents(currentVideo);
+    bindMetaResize(currentVideo);
 
     const shouldResume = wasPlayingBeforeMove(currentVideo);
 
@@ -684,7 +1230,7 @@ console.log("VidLift: content.js injected on", window.location.href);
       originalVideoMap.set(currentVideo, {
         parent: currentVideo.parentNode,
         nextSibling: currentVideo.nextSibling,
-        style: currentVideo.getAttribute("style") || ""
+        style: currentVideo.getAttribute("style") || "",
       });
     }
 
@@ -701,7 +1247,7 @@ console.log("VidLift: content.js injected on", window.location.href);
         height: `${uiSettings.height}px`,
         zIndex: "999998",
         background: "linear-gradient(180deg, rgba(15,23,42,.18), rgba(2,6,23,.32))",
-        opacity: String(uiSettings.opacity)
+        opacity: String(uiSettings.opacity),
       });
 
       const body = document.createElement("div");
@@ -761,7 +1307,6 @@ console.log("VidLift: content.js injected on", window.location.href);
       btnSpeed.addEventListener("click", () => {
         vlMarkUserActivation();
         if (!currentVideo) return;
-
         const cur = currentVideo.playbackRate || 1;
         const idx = speeds.findIndex((s) => Math.abs(s - cur) < 0.001);
         const next = (idx >= 0 ? idx : 0) + 1;
@@ -769,8 +1314,24 @@ console.log("VidLift: content.js injected on", window.location.href);
         vlUpdateOverlayButtons();
       });
 
-      controls.append(btnBack, btnPlay, btnMute, btnFwd, btnPiP, btnSpeed);
+      // Pomodoro chip
+      const pomoChip = document.createElement("button");
+      pomoChip.className = "vl-pill";
+      pomoChip.type = "button";
+      pomoChip.dataset.vl = "pomoChip";
+      pomoChip.title = "Pomodoro";
+      pomoChip.innerHTML = `${svgIcon("speed")} <span>25:00</span>`;
 
+      pomoChip.addEventListener("click", () => {
+        vlMarkUserActivation();
+        vlEnsurePomoWidget();
+        const w = document.getElementById(CONFIG.pomoWidgetId);
+        if (!w) return;
+        w.style.display = (w.style.display === "block") ? "none" : "block";
+        vlRenderPomoWidget();
+      });
+
+      controls.append(btnBack, btnPlay, btnMute, btnFwd, btnPiP, btnSpeed, pomoChip);
       const opacityPanel = document.createElement("div");
       opacityPanel.className = "vl-opacity";
 
@@ -831,6 +1392,11 @@ console.log("VidLift: content.js injected on", window.location.href);
       makeResizableByBorder(overlay);
 
       vlApplyResponsiveScale(overlay);
+      if (runtimeSettings.vidliftDefaultMode === "pomo") {
+  vlEnsurePomoWidget();
+  vlShowPomoWidget(true);
+}
+
     }
 
     const body = overlay.querySelector(".vl-body");
@@ -840,7 +1406,7 @@ console.log("VidLift: content.js injected on", window.location.href);
     Object.assign(currentVideo.style, {
       width: "100%",
       height: "100%",
-      objectFit: "contain",       // ✅ no distortion
+      objectFit: "contain",
       objectPosition: "center",
       background: "black"
     });
@@ -852,10 +1418,17 @@ console.log("VidLift: content.js injected on", window.location.href);
     if (shouldResume) {
       setTimeout(() => currentVideo?.play?.().catch(() => {}), 60);
     }
+
+    mode = "mini";
+
+    // ✅ Fit overlay to this video ratio (and again when metadata arrives)
+    vlFitOverlayToVideo(currentVideo);
+    currentVideo.addEventListener("loadedmetadata", () => vlFitOverlayToVideo(currentVideo), { once: true });
   }
 
   function restoreFromMiniPlayer() {
     if (!currentVideo) return;
+
     const original = originalVideoMap.get(currentVideo);
     const overlay = document.getElementById(CONFIG.overlayId);
 
@@ -929,7 +1502,7 @@ console.log("VidLift: content.js injected on", window.location.href);
   }
 
   // ---------------------------------------------------------
-  // Resize by grabbing BORDER — ✅ LOCK ASPECT RATIO
+  // Resize by grabbing BORDER — LOCK ASPECT RATIO
   // ---------------------------------------------------------
   function isNearBorder(el, x, y) {
     const r = el.getBoundingClientRect();
@@ -1009,13 +1582,11 @@ console.log("VidLift: content.js injected on", window.location.href);
 
         const dx = ev.clientX - startX;
         const dy = ev.clientY - startY;
-
-        const aspect = startW / startH; // ✅ ratio fixed
+        const aspect = vlCurrentAspect;
 
         let w = startW, h = startH;
         let left = startLeft, top = startTop;
 
-        // tentative resize
         if (dir.includes("e")) w = Math.max(CONFIG.minWidth, Math.round(startW + dx));
         if (dir.includes("w")) {
           w = Math.max(CONFIG.minWidth, Math.round(startW - dx));
@@ -1028,7 +1599,6 @@ console.log("VidLift: content.js injected on", window.location.href);
           top = Math.max(0, Math.round(startTop + dy));
         }
 
-        // ✅ lock ratio: choose dominant axis
         const absDx = Math.abs(dx);
         const absDy = Math.abs(dy);
 
@@ -1052,13 +1622,17 @@ console.log("VidLift: content.js injected on", window.location.href);
       };
 
       const onUp = () => {
-        resizing = false;
-        dir = "";
-        saveUiSettings();
-        vlApplyResponsiveScale(target);
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-      };
+  resizing = false;
+  dir = "";
+
+  uiSettings.autoFit = false; // ✅ stop auto-fit après resize manuel
+  saveUiSettings();
+
+  vlApplyResponsiveScale(target);
+  document.removeEventListener("mousemove", onMove);
+  document.removeEventListener("mouseup", onUp);
+};
+
 
       document.addEventListener("mousemove", onMove);
       document.addEventListener("mouseup", onUp);
@@ -1113,6 +1687,7 @@ console.log("VidLift: content.js injected on", window.location.href);
 
   async function vlTryEnterPiP({ requirePlaying = false } = {}) {
     try {
+      if (!isEnabledOnThisSite()) return { ok: false, reason: "DISABLED" };
       if (!currentVideo) return { ok: false, reason: "NO_VIDEO" };
 
       if (requirePlaying && (currentVideo.paused || currentVideo.ended)) {
@@ -1166,34 +1741,60 @@ console.log("VidLift: content.js injected on", window.location.href);
 
     video.addEventListener("leavepictureinpicture", () => {
       if (mode === "pip") mode = "normal";
-      if (vlHadMiniBeforePip) vlShowOverlay();
+      if (vlHadMiniBeforePip && isEnabledOnThisSite()) vlShowOverlay();
     });
   }
 
+  // ---------------------------------------------------------
   // Messages from background/popup
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (!msg?.type) return;
+  // ---------------------------------------------------------
+  try {
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (!msg?.type) return;
 
-    if (msg.type === "VIDLIFT_AUTO_PIP") {
-      if (shouldAutoPiPNow()) {
-        if (!vlHasRecentUserActivation(8000)) {
-          vlShowToast("Auto PiP : clique une fois sur la page puis change d’onglet.");
-        } else {
-          vlTryEnterPiP({ requirePlaying: true });
-        }
+      if (!isEnabledOnThisSite()) return;
+
+      if (msg.type === "VIDLIFT_AUTO_PIP") {
+  if (!shouldAutoPiPNow()) return;
+
+  // on tente DIRECT
+  vlTryEnterPiP({ requirePlaying: true }).then((res) => {
+    if (!res?.ok) {
+      // si refus (souvent NotAllowedError = manque de geste utilisateur)
+      if (!vlHasRecentUserActivation(12000)) {
+        vlShowToast("Auto PiP bloqué : clique une fois sur la page puis change d’onglet.");
       }
     }
-
-    if (msg.type === "VIDLIFT_RETURN_MINI") {
-      vlExitPiPIfAny().finally(() => {
-        if (vlHadMiniBeforePip) vlShowOverlay();
-      });
-    }
-
-    if (msg.type === "VIDLIFT_FORCE_PIP_NOW") {
-      vlMarkUserActivation();
-      vlTryEnterPiP({ requirePlaying: false });
-    }
   });
+}
+
+
+      if (msg.type === "VIDLIFT_RETURN_MINI") {
+        vlExitPiPIfAny().finally(() => {
+          if (vlHadMiniBeforePip && isEnabledOnThisSite()) vlShowOverlay();
+        });
+      }
+
+      if (msg.type === "VIDLIFT_FORCE_PIP_NOW") {
+        vlMarkUserActivation();
+        vlTryEnterPiP({ requirePlaying: false });
+      }
+    });
+  } catch {}
+
+  // When gate changes, control scanning too
+  try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "sync") return;
+      if (changes.vidliftPomodoroEnabled) {
+        runtimeSettings.vidliftPomodoroEnabled = !!changes.vidliftPomodoroEnabled.newValue;
+           applyModeFromSettings();
+     }
+      if (changes.vidliftEnableGlobal || changes.vidliftDisabledHosts) {
+        updateScannerFromGate();
+        applyModeFromSettings();
+      }
+    });
+  } catch {}
 
 })();

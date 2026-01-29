@@ -90,29 +90,6 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
   }
 });
 
-// --- BROWSER BLUR / FOCUS CHANGE ---
-chrome.windows.onFocusChanged.addListener(async (windowId) => {
-  // WINDOW_ID_NONE => browser lost focus (alt-tab to another app)
-  if (windowId === chrome.windows.WINDOW_ID_NONE) {
-    if (settings.vidliftDefaultMode !== "pip") return;
-    if (!settings.vidliftAutoPiPOnBrowserBlur) return;
-
-    if (lastFocusedWindowId != null) {
-      const tabId = await getActiveTabId(lastFocusedWindowId);
-      await safeSend(tabId, { type: "VIDLIFT_AUTO_PIP" });
-    }
-    return;
-  }
-
-  // browser regained focus
-  lastFocusedWindowId = windowId;
-
-  if (settings.vidliftReturnToMiniOnFocus) {
-    const tabId = await getActiveTabId(windowId);
-    await safeSend(tabId, { type: "VIDLIFT_RETURN_MINI" });
-  }
-});
-
 // init lastActiveTabByWindow on startup
 chrome.runtime.onStartup?.addListener(async () => {
   try {
